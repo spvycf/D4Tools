@@ -106,6 +106,59 @@ def test_overlay_hint_boxes_do_not_hide_paragon_markers():
     assert visible_paragon_markers(before, boxed, marks, (0., 0.), False) == [marks[0], marks[2]]
 
 
+def _glyph_board():
+    board = np.full((360, 640), 22, dtype=np.uint8)
+    rng = np.random.default_rng(11)
+    cells = [(r, c) for r in range(11) for c in range(11) if abs(r - 5) + abs(c - 5) <= 6]
+    targets = [(2, 5), (5, 2), (5, 8), (8, 5), (5, 5)]
+    ox, oy, step = 445.0, 102.0, 10.0
+    for r, c in cells:
+        x, y = round(ox + c * step), round(oy + r * step)
+        cv2.circle(board, (x, y), 4, 185, -1)
+        cv2.line(board, (x - 2, y - 1), (x + 2, y + 1), int(rng.integers(40, 90)), 1)
+    return board, [(cells, targets)]
+
+
+def _capture_overlay_boxes(base, marks):
+    """Simulate a 1080p capture that still contains the gold hint boxes, then shrink to tracking size."""
+    height, width = 1080, 1920
+    big = cv2.resize(base, (width, height), interpolation=cv2.INTER_LINEAR)
+    color = cv2.cvtColor(big, cv2.COLOR_GRAY2BGR)
+    sx, sy = width / base.shape[1], height / base.shape[0]
+    gold = (0x65, 0xCA, 0xFF)
+    for x, y, radius in marks:
+        rad = radius * min(sx, sy)
+        cv2.rectangle(
+            color,
+            (round(x * sx - rad), round(y * sy - rad)),
+            (round(x * sx + rad), round(y * sy + rad)),
+            gold, 3, cv2.LINE_AA,
+        )
+    gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+    return cv2.resize(gray, (base.shape[1], base.shape[0]), interpolation=cv2.INTER_AREA)
+
+
+def test_glyph_nodes_keep_hints_when_capture_includes_overlay_boxes():
+    board, boards = _glyph_board()
+    tracker = ParagonTracking()
+    shown = []
+    last = []
+    try:
+        for i in range(12):
+            frame = board if not last else _capture_overlay_boxes(board, last)
+            marks = tracker.update(frame, boards, i / 30, True)
+            if tracker.pending is not None:
+                tracker.pending[0].result(timeout=2)
+                marks = tracker.update(frame, boards, i / 30, True)
+            last = marks
+            shown.append(len(marks))
+    finally:
+        tracker.close()
+    locked = shown[1:]
+    assert locked
+    assert all(count == locked[0] and count > 0 for count in locked)
+
+
 def test_locked_paragon_hints_stay_visible_when_capture_includes_overlay_boxes():
     board = np.full((360, 640), 22, dtype=np.uint8)
     step = 10.0

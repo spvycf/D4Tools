@@ -12,6 +12,11 @@ ATLAS_SCALE = .42
 SEARCH_WIDTHS = (24, 29, 35, 41, 47, 57, 70, 85, 104, 127)
 SEARCH_MARGIN = 21
 TERRAIN_INSET = .035
+MIN_NEEDLE_WIDTH = 22
+ZOOM_REFINE_RATIO = .07
+ZOOM_REFINE_MIN_STEP = 2
+LOCKED_REFINE_RADIUS = 1
+FULL_REFINE_SECONDS = .25
 
 
 @dataclass(frozen=True)
@@ -57,6 +62,7 @@ class MinimapTracker:
         self.generation = 0
         self.match = None
         self.retry_at = 0.0
+        self.last_full_refine = float("-inf")
 
     def close(self):
         self.executor.shutdown(wait=False, cancel_futures=True)
@@ -64,6 +70,7 @@ class MinimapTracker:
     def reset(self):
         self.match = None
         self.retry_at = 0.0
+        self.last_full_refine = float("-inf")
         self.generation += 1
         if self.pending and self.pending.cancel():
             self.pending = None
@@ -107,10 +114,13 @@ class MinimapTracker:
             region, x + p, y + q, width, second
         )
 
-    def refine(self, patch, previous):
-        step = max(2, math.ceil(previous.width * .07))
+    def refine(self, patch, previous, full=True):
+        if full:
+            step = max(ZOOM_REFINE_MIN_STEP, math.ceil(previous.width * ZOOM_REFINE_RATIO))
+        else:
+            step = LOCKED_REFINE_RADIUS
         results = []
-        for width in range(max(22, previous.width - step), previous.width + step + 1):
+        for width in range(max(MIN_NEEDLE_WIDTH, previous.width - step), previous.width + step + 1):
             matches = self.compare(previous.region, self.needle(patch, width), previous)
             results.extend(matches)
         return self.choose(results, .39, .045)
@@ -150,8 +160,17 @@ class MinimapTracker:
             self.pending = None
             if match[0] == self.generation:
                 previous = match[1]
-        self.match = self.refine(patch, previous) if previous else None
         now = time.monotonic()
+        if previous:
+            full = now - self.last_full_refine >= FULL_REFINE_SECONDS
+            self.match = self.refine(patch, previous, full=full)
+            if self.match is None and not full:
+                self.match = self.refine(patch, previous, full=True)
+                full = True
+            if full and self.match:
+                self.last_full_refine = now
+        else:
+            self.match = None
         if self.match is None and self.pending is None and now >= self.retry_at and patch.std() > 8:
             generation = self.generation
             self.retry_at = now + .9

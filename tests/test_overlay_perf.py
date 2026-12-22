@@ -82,6 +82,29 @@ class OverlayPerfTests(unittest.TestCase):
         self.assertLessEqual(len(minimap.SEARCH_WIDTHS), 12)
         self.assertIn(41, minimap.SEARCH_WIDTHS)
 
+    def test_locked_minimap_refine_uses_narrow_width_ladder(self):
+        image = np.zeros((80, 80), np.uint8)
+        maps = [("region", image, np.zeros((0, 2), np.float32))]
+        tracker = minimap.MinimapTracker(maps)
+        try:
+            previous = minimap.Match("region", 10, 10, 40, 0.9)
+            patch = np.zeros((40, 40), np.uint8)
+            widths = []
+
+            def needle(_patch, width):
+                widths.append(width)
+                return np.zeros((8, width), np.float32)
+
+            tracker.needle = needle
+            tracker.compare = lambda *_args, **_kwargs: ()
+            tracker.refine(patch, previous, full=False)
+            self.assertEqual(widths, [39, 40, 41])
+            widths.clear()
+            tracker.refine(patch, previous, full=True)
+            self.assertGreater(len(widths), 3)
+        finally:
+            tracker.close()
+
     def test_hud_helpers_reuse_sidebar_probe(self):
         frame = np.zeros((720, 1280, 3), np.uint8)
         self.assertEqual(read_hud(frame, sidebar_open=True), [])

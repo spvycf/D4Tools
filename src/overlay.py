@@ -50,8 +50,13 @@ from world_data import REGION_SCALE
 from world_legend import WORLD_MAP_HEADER_BOTTOM, world_legend_layout_for
 
 VERSION = "0.7.10"
-FRAME_INTERVAL = 1 / 60
-HELPERS_INTERVAL = 1 / 45
+RENDER_INTERVAL = 1 / 60
+RECOGNIZE_INTERVAL = 1 / 30
+HELPERS_INTERVAL = 1 / 20
+IDLE_WAIT_SECONDS = 0.15
+OPENCV_THREAD_LIMIT = 2
+NORMAL_PRIORITY_CLASS = 0x00000020
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 WORLD_DETAIL_MIN_ZOOM = 0.38
 HELLTIDE_MARKER_KINDS = {"worm", "chest_mystery", "chest_steel", "helltide_event", "ritual"}
 
@@ -79,6 +84,8 @@ set_dpi = bind(USER32, "SetProcessDpiAwarenessContext", wt.BOOL, wt.HANDLE)
 window_dpi = bind(USER32, "GetDpiForWindow", wt.UINT, wt.HWND)
 begin_timer_period = bind(WINMM, "timeBeginPeriod", wt.UINT, wt.UINT)
 end_timer_period = bind(WINMM, "timeEndPeriod", wt.UINT, wt.UINT)
+current_process = bind(KERNEL32, "GetCurrentProcess", wt.HANDLE)
+set_priority_class = bind(KERNEL32, "SetPriorityClass", wt.BOOL, wt.HANDLE, wt.DWORD)
 
 
 def window_process(window):
@@ -130,6 +137,29 @@ def timer_marker(width, height):
     return x0, y1 + max(1, round(2 * scale)), size, ("timers", x1 - x0)
 
 
+def overlay_capture_needed(overlay_visible, diagnose):
+    """Keep capturing while the overlay is shown, or while diagnostics still need a frame."""
+    if diagnose:
+        return True
+    return overlay_visible is None or overlay_visible.is_set()
+
+
+def apply_process_priority(lower):
+    """Drop D4Tools below the game while recognition is active; restore otherwise."""
+    priority = BELOW_NORMAL_PRIORITY_CLASS if lower else NORMAL_PRIORITY_CLASS
+    if set_priority_class(current_process(), priority):
+        logging.info(
+            "[D4Tools][Priority] 进程优先级更新 lowered=%s priority=0x%08x",
+            lower, priority,
+        )
+        return True
+    logging.warning(
+        "[D4Tools][Priority] 进程优先级更新失败 lowered=%s err=%s 优先级未改",
+        lower, ct.get_last_error(),
+    )
+    return False
+
+
 def cursor_client_pos(left, top, width, height):
     pt = wt.POINT()
     if not get_cursor_pos(ct.byref(pt)):
@@ -152,6 +182,7 @@ def work(
     bag_grid_enabled=None,
     sidebar_build_enabled=None,
     diagnostic_state=None,
+    overlay_visible=None,
 ):
     publish(None, None, [], "loading")
     map_updates = queue.SimpleQueue()
@@ -163,6 +194,8 @@ def work(
     count = 0
     previous_window = previous_bounds = None
     game = world_visible = False
+    capture_paused = False
+    priority_lowered = False
     process_name = process_error = None
     retry_process_at = 0.0
     next_diagnostic_sample = 0.0
@@ -265,16 +298,30 @@ def work(
                 tracking_maps = enabled
             build = selected_build()
             build_info_now = selected_build_aspects()
+            capture_needed = overlay_capture_needed(overlay_visible, diagnose)
+            want_low_priority = bool(game and capture_needed)
+            if want_low_priority != priority_lowered and apply_process_priority(want_low_priority):
+                priority_lowered = want_low_priority
+            if not capture_needed:
+                if not capture_paused:
+                    logging.info("[D4Tools][Capture] 识别截屏跳过 overlayVisible=False")
+                    capture_paused = True
+                publish(None, None, [], "hidden", count)
+                stopping.wait(IDLE_WAIT_SECONDS)
+                continue
+            if capture_paused:
+                logging.info("[D4Tools][Capture] 识别截屏恢复 overlayVisible=True")
+                capture_paused = False
             if (
                 not diagnose and not enabled and not build and not build_info_now and not hud_enabled.is_set()
                 and not timers_enabled.is_set() and not bag_on
             ):
                 publish(None, None, [], "worms_disabled", count)
-                stopping.wait(.15)
+                stopping.wait(IDLE_WAIT_SECONDS)
                 continue
             if not bounds:
                 publish(None, None, [], "waiting", count)
-                stopping.wait(.15)
+                stopping.wait(IDLE_WAIT_SECONDS)
                 continue
             left, top, width, height = bounds
             pixels = capture.grab(left, top, width, height)
@@ -282,7 +329,7 @@ def work(
                 sample_diagnostics(diagnostic_state, pixels, capture.last_error)
             if pixels is None:
                 publish(window, None, [], "waiting", count)
-                stopping.wait(.15)
+                stopping.wait(IDLE_WAIT_SECONDS)
                 continue
 
             def gray_frame():
@@ -334,7 +381,7 @@ def work(
                         psize = overlay_px(view_h, 11.5, floor=11)
                     markers.append((px, py, psize, ("paragon_plan", tuple(board_plan))))
                 publish(window, view_bounds, markers, "paragon_targets", node_count)
-                stopping.wait(max(0, FRAME_INTERVAL - (time.monotonic() - started)))
+                stopping.wait(max(0, RECOGNIZE_INTERVAL - (time.monotonic() - started)))
                 continue
             if paragon_layout is not None:
                 paragon_tracking.reset()
@@ -358,7 +405,7 @@ def work(
                     publish(window, view_bounds, markers, "skill_targets", len(markers))
                 else:
                     publish(window, view_bounds, [], "skill_targets", 0)
-                stopping.wait(max(0, FRAME_INTERVAL - (time.monotonic() - started)))
+                stopping.wait(max(0, RECOGNIZE_INTERVAL - (time.monotonic() - started)))
                 continue
 
             def collect_screen_helpers(hud_active, sidebar_open=False, minimap_matched=False, gray=None):
@@ -472,7 +519,9 @@ def work(
                 sidebar_tab_streak = 0
                 last_sidebar_tab = None
             publish(window, bounds, markers, status, count, map_count)
-            stopping.wait(max(0, FRAME_INTERVAL - (time.monotonic() - started)))
+            stopping.wait(max(0, RECOGNIZE_INTERVAL - (time.monotonic() - started)))
+        if priority_lowered:
+            apply_process_priority(False)
 
 
 class Overlay:
@@ -969,7 +1018,7 @@ def main():
     parser.add_argument("--probe", type=Path, help="Check map recognition against a saved screenshot")
     parser.add_argument("--probe-minimap", type=Path, help="Check minimap recognition on a game screenshot")
     args = parser.parse_args()
-    cv2.setNumThreads(min(4, os.cpu_count() or 1))
+    cv2.setNumThreads(min(OPENCV_THREAD_LIMIT, os.cpu_count() or 1))
     CACHE.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=CACHE / "overlay.log", encoding="utf-8", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
@@ -1771,6 +1820,7 @@ def main():
                 bag_grid_enabled=bag_grid_enabled,
                 sidebar_build_enabled=sidebar_build_enabled,
                 diagnostic_state=diagnostic_state,
+                overlay_visible=overlay_visible,
             )
         except Exception as exc:
             diagnostic_state["worker_error"] = True
@@ -1908,10 +1958,10 @@ def main():
                     diagnostic_state["render"] = ("ok", None)
                 if testing:
                     diagnostic_state["test"] = ("shown", None)
-        next_frame += FRAME_INTERVAL
+        next_frame += RENDER_INTERVAL
         now = time.monotonic()
         if next_frame <= now:
-            next_frame = now + FRAME_INTERVAL
+            next_frame = now + RENDER_INTERVAL
         root.after(max(1, round((next_frame - now) * 1000)), poll)
 
     poll.markers = []
