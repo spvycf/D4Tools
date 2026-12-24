@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
+from affix_rows import affix_names, affix_row, is_tempered_affix, ordered_affix_rows, short_affix_name
 from overview_labels import prepare_overview_labels
 from paragon_highlight import prepare_board
 from mercenary import normalize_mercenary, prepare_mercenary_catalog
@@ -67,9 +68,7 @@ def public_client(planner):
 
 
 def _clean_affix_desc(desc):
-    text = re.sub(r"[+\-]?\s*\[[^\]]*\]\s*%?", "", str(desc or ""))
-    text = re.sub(r"\s{2,}", " ", text).strip()
-    return text
+    return short_affix_name(desc)
 
 
 def catalog_cache_dir():
@@ -155,15 +154,48 @@ def _cached_build(bd, url):
     return title, _apply_default_variant(profiles, url), dict(items)
 
 
-def _load_affix_names(version, lang):
+def _load_affix_catalog(version, lang):
+    """读取词缀短名和是否回火。"""
     raw = _load_d2core_json(version, f"affix_{lang}.json")
     if not isinstance(raw, dict):
         return {}
+    catalog = {}
+    for entry in raw.get("affix") or []:
+        if not isinstance(entry, dict) or not entry.get("key") or not entry.get("desc"):
+            continue
+        key = entry["key"]
+        catalog[key] = {
+            "name": short_affix_name(entry.get("desc")),
+            "tempered": is_tempered_affix(key, entry.get("tempered")),
+        }
+    return catalog
+
+
+def _load_affix_names(version, lang):
     return {
-        entry["key"]: _clean_affix_desc(entry.get("desc"))
-        for entry in raw.get("affix") or []
-        if isinstance(entry, dict) and entry.get("key") and entry.get("desc")
+        key: meta["name"]
+        for key, meta in _load_affix_catalog(version, lang).items()
+        if meta.get("name")
     }
+
+
+def _d2core_affix_rows(mods, catalog):
+    """把 D2Core 装备 mods 收成带回火、精造标记的词缀行。"""
+    rows = []
+    for mod in mods or ():
+        if not isinstance(mod, dict):
+            continue
+        key = str(mod.get("name") or "")
+        meta = catalog.get(key) or {}
+        name = meta.get("name") or short_affix_name(key)
+        if not name:
+            continue
+        rows.append(affix_row(
+            name,
+            tempered=is_tempered_affix(key, meta.get("tempered")),
+            masterwork=int(mod.get("critLevel") or 0) > 0,
+        ))
+    return ordered_affix_rows(rows)
 
 
 def _load_socket_names(version, lang):
@@ -309,8 +341,8 @@ def fetch_d2core(url, refresh=False):
             }
         except (OSError, KeyError, ValueError, TypeError):
             logging.debug("Could not load D2Core English Paragon board names", exc_info=True)
-    affixes_zh = _load_affix_names(version, "zhCN")
-    affixes_en = _load_affix_names(version, "enUS")
+    affixes_zh = _load_affix_catalog(version, "zhCN")
+    affixes_en = _load_affix_catalog(version, "enUS")
     sockets_zh_map = _load_socket_names(version, "zhCN")
     sockets_en_map = _load_socket_names(version, "enUS")
     talisman_zh_map = _load_talisman_names(version, "zhCN")
@@ -354,10 +386,10 @@ def fetch_d2core(url, refresh=False):
                 or key_l.startswith("affix_legendary")
             )
             mods = item.get("mods") or []
-            mod_zh = [affixes_zh.get(m.get("name", ""), "") for m in mods if isinstance(m, dict)]
-            mod_en = [affixes_en.get(m.get("name", ""), "") for m in mods if isinstance(m, dict)]
-            mod_zh = [m for m in mod_zh if m]
-            mod_en = [m for m in mod_en if m]
+            rows_zh = _d2core_affix_rows(mods, affixes_zh)
+            rows_en = _d2core_affix_rows(mods, affixes_en)
+            mod_zh = affix_names(rows_zh)
+            mod_en = affix_names(rows_en)
             raw_sockets = item.get("sockets") or []
             sock_zh = _format_sockets(raw_sockets, sockets_zh_map, english=False)
             sock_en = _format_sockets(raw_sockets, sockets_en_map, english=True)
@@ -377,6 +409,8 @@ def fetch_d2core(url, refresh=False):
                     "rarity": rarity,
                     "affixes_zh": tuple(mod_zh),
                     "affixes_en": tuple(mod_en),
+                    "affix_rows_zh": rows_zh,
+                    "affix_rows_en": rows_en,
                     "sockets_zh": sock_zh,
                     "sockets_en": sock_en,
                 }

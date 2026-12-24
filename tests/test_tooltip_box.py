@@ -65,6 +65,12 @@ class TooltipBoxAndBuildTargetTests(unittest.TestCase):
     def test_d2core_affix_cleaning_and_build_gear_targets(self):
         self.assertEqual(d2core._clean_affix_desc("+[8.0 - 10.0]% 攻击速度"), "攻击速度")
         self.assertEqual(d2core._clean_affix_desc("+[981 - 1,225] 护甲值"), "护甲值")
+        self.assertEqual(d2core._clean_affix_desc("+[100 - 121] 点智力"), "智力")
+        self.assertEqual(d2core._clean_affix_desc("+[100 - 121] 点力量"), "力量")
+        self.assertEqual(d2core._clean_affix_desc("+[100 - 121] 点意力"), "意力")
+        self.assertEqual(d2core._clean_affix_desc("+[100 - 121] 点敏捷"), "敏捷")
+        self.assertEqual(d2core._clean_affix_desc("+100 点全属性"), "全属性")
+        self.assertEqual(d2core._clean_affix_desc("点火焰抗性"), "火焰抗性")
 
         profile = {"items": {"0": "0:0", "1": "0:1"}}
         items = {

@@ -8,6 +8,7 @@ import unicodedata
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
+from affix_rows import affix_names, affix_row, ordered_affix_rows, short_affix_name
 from aspects_data import lookup_aspect
 import maxroll
 from paragon_highlight import prepare_board
@@ -391,6 +392,90 @@ def _clean_d4b_stat(text):
     return text
 
 
+def _d4builds_slot_affixes(slot_name, stats_raw, temp_raw, affix_zh_by_en):
+    """收集 D4Builds 槽位词缀短名，回火词缀置底。"""
+    rows_en, rows_zh = [], []
+    seen_en, seen_zh = set(), set()
+    temper_stats = {
+        _clean_d4b_stat(stat)
+        for stat in (temp_raw.get(slot_name) or ())
+        if _clean_d4b_stat(stat)
+    }
+    for stat in list(stats_raw.get(slot_name) or ()) + list(temp_raw.get(slot_name) or ()):
+        raw_clean = _clean_d4b_stat(stat)
+        clean_stat = short_affix_name(raw_clean)
+        if not clean_stat:
+            continue
+        tempered = raw_clean in temper_stats
+        if clean_stat not in seen_en:
+            seen_en.add(clean_stat)
+            rows_en.append(affix_row(clean_stat, tempered=tempered))
+        mapped_zh = short_affix_name(
+            affix_zh_by_en.get(_norm_key(raw_clean)) or affix_zh_by_en.get(_norm_key(clean_stat)) or ""
+        )
+        if mapped_zh and mapped_zh not in seen_zh:
+            seen_zh.add(mapped_zh)
+            rows_zh.append(affix_row(mapped_zh, tempered=tempered))
+    rows_zh = ordered_affix_rows(rows_zh)
+    rows_en = ordered_affix_rows(rows_en)
+    return rows_zh, rows_en, affix_names(rows_zh), affix_names(rows_en)
+
+
+def _d4builds_variant_gear(v_idx, gear_raw, gems_raw, stats_raw, temp_raw, item_by_en, rune_by_en, affix_zh_by_en, items):
+    """解析一个 D4Builds 变体的装备槽，并写入 items。"""
+    gear_slots = {}
+    for slot_name, raw_val in (gear_raw or {}).items():
+        raw_text = str(raw_val or "").strip()
+        item_type = _SLOT_TYPE_MAP.get(slot_name.strip().lower(), "")
+        sock_zh, sock_en = _format_d4b_sockets((gems_raw or {}).get(slot_name), rune_by_en)
+        if not raw_text and not sock_zh:
+            continue
+        rows_zh, rows_en, aff_zh, aff_en = _d4builds_slot_affixes(
+            slot_name, stats_raw, temp_raw, affix_zh_by_en,
+        )
+        matched_asp = lookup_aspect(name=raw_text) if raw_text else None
+        matched_uniq = item_by_en.get(_norm_key(raw_text)) if (raw_text and not matched_asp) else None
+        if matched_asp:
+            akey, nid, azh, aen, _cat = matched_asp
+            rarity = "legendary"
+            base_id = akey
+            disp_zh = azh or raw_text
+            disp_en = aen or raw_text
+            power = {"nid": nid, "name": disp_en}
+        elif matched_uniq:
+            ukey, uzh, uen, urarity = matched_uniq
+            rarity = urarity
+            base_id = ukey
+            disp_zh = uzh or raw_text
+            disp_en = uen or raw_text
+            power = None
+        else:
+            is_asp_text = "aspect" in raw_text.lower()
+            rarity = "legendary" if is_asp_text else ("unique" if raw_text else "")
+            base_id = raw_text
+            disp_zh = raw_text
+            disp_en = raw_text
+            power = {"name": raw_text} if is_asp_text else None
+        item_id = f"{v_idx}:{slot_name}"
+        gear_slots[slot_name] = item_id
+        items[item_id] = {
+            "id": base_id,
+            "name": disp_zh,
+            "name_en": disp_en,
+            "itemType": item_type or slot_name,
+            "rarity": rarity,
+            "tracked": bool(rarity),
+            "legendaryPower": power,
+            "sockets_zh": sock_zh,
+            "sockets_en": sock_en,
+            "affixes_zh": tuple(aff_zh),
+            "affixes_en": tuple(aff_en),
+            "affix_rows_zh": rows_zh,
+            "affix_rows_en": rows_en,
+        }
+    return gear_slots
+
+
 def parse_d4builds_profile(build_doc, var_index=0, static_data=None):
     """Parse decoded D4Builds Firestore build document into (title, profiles, items)."""
     if not isinstance(build_doc, dict) or not build_doc.get("class"):
@@ -424,65 +509,10 @@ def parse_d4builds_profile(build_doc, var_index=0, static_data=None):
         stats_raw = _field("newStats") or _field("stats") or {}
         temp_raw = _field("temperingStats") or {}
 
-        gear_slots = {}
-        for slot_name, raw_val in gear_raw.items():
-            raw_text = str(raw_val or "").strip()
-            item_type = _SLOT_TYPE_MAP.get(slot_name.strip().lower(), "")
-            sock_zh, sock_en = _format_d4b_sockets(gems_raw.get(slot_name), rune_by_en)
-            if not raw_text and not sock_zh:
-                continue
-
-            aff_en, aff_zh = [], []
-            for stat in list(stats_raw.get(slot_name) or ()) + list(temp_raw.get(slot_name) or ()):
-                clean_stat = _clean_d4b_stat(stat)
-                if not clean_stat:
-                    continue
-                if clean_stat not in aff_en:
-                    aff_en.append(clean_stat)
-                mapped_zh = affix_zh_by_en.get(_norm_key(clean_stat))
-                if mapped_zh and mapped_zh not in aff_zh:
-                    aff_zh.append(mapped_zh)
-
-            matched_asp = lookup_aspect(name=raw_text) if raw_text else None
-            matched_uniq = item_by_en.get(_norm_key(raw_text)) if (raw_text and not matched_asp) else None
-
-            if matched_asp:
-                akey, nid, azh, aen, _cat = matched_asp
-                rarity = "legendary"
-                base_id = akey
-                disp_zh = azh or raw_text
-                disp_en = aen or raw_text
-                power = {"nid": nid, "name": disp_en}
-            elif matched_uniq:
-                ukey, uzh, uen, urarity = matched_uniq
-                rarity = urarity
-                base_id = ukey
-                disp_zh = uzh or raw_text
-                disp_en = uen or raw_text
-                power = None
-            else:
-                is_asp_text = "aspect" in raw_text.lower()
-                rarity = "legendary" if is_asp_text else ("unique" if raw_text else "")
-                base_id = raw_text
-                disp_zh = raw_text
-                disp_en = raw_text
-                power = {"name": raw_text} if is_asp_text else None
-
-            item_id = f"{v_idx}:{slot_name}"
-            gear_slots[slot_name] = item_id
-            items[item_id] = {
-                "id": base_id,
-                "name": disp_zh,
-                "name_en": disp_en,
-                "itemType": item_type or slot_name,
-                "rarity": rarity,
-                "tracked": bool(rarity),
-                "legendaryPower": power,
-                "sockets_zh": sock_zh,
-                "sockets_en": sock_en,
-                "affixes_zh": tuple(aff_zh),
-                "affixes_en": tuple(aff_en),
-            }
+        gear_slots = _d4builds_variant_gear(
+            v_idx, gear_raw, gems_raw, stats_raw, temp_raw,
+            item_by_en, rune_by_en, affix_zh_by_en, items,
+        )
 
         # Horadric Seal & 6 Talisman Charms.
         raw_seal = _field("seal")

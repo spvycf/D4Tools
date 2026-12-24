@@ -15,6 +15,7 @@ import threading
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
+from affix_rows import affix_names, affix_row, is_tempered_affix, ordered_affix_rows, short_affix_name
 from paragon_highlight import prepare_board
 
 LOGGER = logging.getLogger(__name__)
@@ -407,18 +408,21 @@ def _mobalytics_profile(variant, name, class_name, catalog, items, offset):
         if not title:
             continue
         modifiers = entity.get("modifiers") if isinstance(entity.get("modifiers"), dict) else {}
-        affixes = []
+        affix_rows = []
+        seen = set()
         for key in ("gearStats", "implicitStats"):
             for affix in modifiers.get(key) or ():
                 if not isinstance(affix, dict):
                     continue
-                label = _humanize_slug(affix.get("id") or affix.get("name") or "")
-                if label and label not in affixes:
-                    affixes.append(label)
+                raw_id = str(affix.get("id") or affix.get("name") or "")
+                label = short_affix_name(_humanize_slug(raw_id))
+                if label and label not in seen:
+                    seen.add(label)
+                    affix_rows.append(affix_row(label, tempered=is_tempered_affix(raw_id, affix.get("tempered"))))
         rarity = "unique" if entity_type == "uniqueItems" else "legendary" if entity_type == "aspects" else ""
         item_id = f"m{offset}:{slot_name}"
         gear_items[slot_name] = item_id
-        items[item_id] = _item_record(title, slot_name, rarity, affixes, title if rarity == "legendary" else "")
+        items[item_id] = _item_record(title, slot_name, rarity, affix_rows, title if rarity == "legendary" else "")
     skill_ranks, _points = _skills_from_object(variant)
     screen_nodes = _screen_nodes(class_name, skill_ranks, _point_clouds([variant]), catalog)
     paragon = _mobalytics_paragon(variant.get("paragon") if isinstance(variant.get("paragon"), dict) else {}, class_name, catalog)
@@ -509,14 +513,17 @@ def _infinity_item(piece, catalog):
     title = title or aspect or str(piece.get("itemId") or piece.get("aspectId") or "")
     if not title:
         return None
-    labels = []
+    affix_rows = []
+    seen = set()
     for affix in piece.get("affixes") or ():
         if not isinstance(affix, dict):
             continue
-        label = affixes.get(str(affix.get("affixId") or "")) or _humanize_slug(affix.get("affixId") or "")
-        if label and label not in labels:
-            labels.append(label)
-    return _item_record(title, str(piece.get("slot") or ""), rarity, labels, aspect or "")
+        affix_id = str(affix.get("affixId") or "")
+        label = short_affix_name(affixes.get(affix_id) or _humanize_slug(affix_id))
+        if label and label not in seen:
+            seen.add(label)
+            affix_rows.append(affix_row(label, tempered=is_tempered_affix(affix_id, affix.get("tempered"))))
+    return _item_record(title, str(piece.get("slot") or ""), rarity, affix_rows, aspect or "")
 
 
 def _item_record(title, slot_name, rarity, affixes, aspect_name):
@@ -527,6 +534,11 @@ def _item_record(title, slot_name, rarity, affixes, aspect_name):
         base = f"unique_{slug}"
     else:
         base = slug
+    rows = ordered_affix_rows(
+        row if isinstance(row, dict) else affix_row(short_affix_name(row))
+        for row in (affixes or ())
+    )
+    names = affix_names(rows)
     return {
         "id": base,
         "name": title,
@@ -535,8 +547,10 @@ def _item_record(title, slot_name, rarity, affixes, aspect_name):
         "rarity": rarity,
         "tracked": bool(rarity or title),
         "legendaryPower": {"name": aspect_name or title} if rarity == "legendary" else None,
-        "affixes_zh": tuple(affixes),
-        "affixes_en": tuple(affixes),
+        "affixes_zh": names,
+        "affixes_en": names,
+        "affix_rows_zh": rows,
+        "affix_rows_en": rows,
     }
 
 

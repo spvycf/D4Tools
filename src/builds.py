@@ -4,6 +4,7 @@ import re
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from affix_rows import affix_row, ordered_affix_rows, short_affix_name
 from aspects_data import clean_aspect_search, lookup_aspect
 from d2core import d2core_bd_id, fetch_d2core
 from d4builds import fetch_d4builds_build
@@ -281,6 +282,20 @@ def build_gear_targets(profile, items):
     )
 
 
+def _sidebar_affix_rows(item, english=False):
+    """优先使用导入时保留的回火/精造标记，旧数据回退为纯名称。"""
+    rows = item.get("affix_rows_en" if english else "affix_rows_zh")
+    if rows:
+        return ordered_affix_rows(rows)
+    names = item.get("affixes_en" if english else "affixes_zh") or ()
+    fallback = []
+    for name in names:
+        short = short_affix_name(name)
+        if short:
+            fallback.append(affix_row(short))
+    return ordered_affix_rows(fallback)
+
+
 def _sidebar_gear_entry(item, english=False):
     key = (item.get("id") or "").strip()
     power = item.get("legendaryPower") or {}
@@ -304,17 +319,17 @@ def _sidebar_gear_entry(item, english=False):
     sockets = (item.get("sockets_en") if english else item.get("sockets_zh")) or ""
     if not rarity and (matched or low_key.startswith("affix_legendary") or power_nid or power_name):
         rarity = "legendary"
-    return name, sockets, rarity
+    return name, sockets, rarity, _sidebar_affix_rows(item, english=english)
 
 
 def _format_sidebar_slot(slot_label, entry, english=False):
     if entry is None:
         empty_power = "Empty" if english else "空槽位"
-        return (slot_label, empty_power, slot_label, "empty")
-    name, sockets, rarity = entry
+        return (slot_label, empty_power, slot_label, "empty", ())
+    name, sockets, rarity, affix_rows = entry
     power_line = name or slot_label
     gem_line = f"{slot_label} · {sockets}" if sockets else f"{slot_label} · {'No gem' if english else '无镶嵌'}"
-    return (slot_label, power_line, gem_line, rarity)
+    return (slot_label, power_line, gem_line, rarity, affix_rows)
 
 
 def build_sidebar_panel_data(profile, items, english=False):

@@ -7,6 +7,7 @@ import re
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from affix_rows import affix_names, affix_row, is_tempered_affix, ordered_affix_rows, short_affix_name
 from aspects_data import lookup_aspect
 import d2core
 from paragon_highlight import prepare_board
@@ -51,7 +52,7 @@ def _load_maxroll_game_data():
                 if isinstance(raw, dict):
                     for entry in raw.get("affix") or ():
                         if isinstance(entry, dict) and entry.get("id") and entry.get("desc"):
-                            target[int(entry["id"])] = d2core._clean_affix_desc(entry["desc"])
+                            target[int(entry["id"])] = short_affix_name(entry["desc"])
     except (OSError, ValueError, TypeError):
         logging.debug("Could not cross-load D2Core affix IDs for Maxroll", exc_info=True)
 
@@ -265,32 +266,46 @@ def _convert_skill_steps(skill_section):
     return {"steps": new_steps}
 
 
-def parse_maxroll_profile(raw, fragment="", game_data=None):
-    """Parse Maxroll planner JSON envelope into normalized (title, profiles, items)."""
-    envelope = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
-    data = envelope["data"]
-    if isinstance(data, str):
-        data = json.loads(data)
-    raw_profiles = data["profiles"]
-    if not isinstance(raw_profiles, list) or not raw_profiles or not all(isinstance(p, dict) for p in raw_profiles):
-        raise ValueError("Empty or invalid Maxroll profiles")
+def _maxroll_item_affixes(item, affix_id_to_key, affix_desc_zh, affix_desc_en, zh_affixes, en_affixes):
+    """收集 Maxroll 装备词缀短名，回火条目标记后置底。"""
+    rows_zh, rows_en = [], []
+    seen_zh, seen_en = set(), set()
+    temper_ids = {
+        int(entry["nid"])
+        for entry in (item.get("tempered") or ())
+        if isinstance(entry, dict) and entry.get("nid")
+    }
+    for entry in list(item.get("explicits") or ()) + list(item.get("tempered") or ()):
+        if not isinstance(entry, dict) or not entry.get("nid"):
+            continue
+        nid = int(entry["nid"])
+        akey = affix_id_to_key.get(nid, "")
+        tempered = nid in temper_ids or is_tempered_affix(akey)
+        dz = short_affix_name(affix_desc_zh.get(nid) or (zh_affixes.get(akey) or {}).get("prefix") or "")
+        de = short_affix_name(affix_desc_en.get(nid) or (en_affixes.get(akey) or {}).get("prefix") or akey)
+        if dz and dz not in seen_zh:
+            seen_zh.add(dz)
+            rows_zh.append(affix_row(dz, tempered=tempered))
+        if de and de not in seen_en:
+            seen_en.add(de)
+            rows_en.append(affix_row(de, tempered=tempered))
+    rows_zh = ordered_affix_rows(rows_zh)
+    rows_en = ordered_affix_rows(rows_en)
+    return rows_zh, rows_en, affix_names(rows_zh), affix_names(rows_en)
 
-    if game_data is None:
-        game_data = _load_maxroll_game_data()
 
-    min_data = game_data["min"]
-    zh_items = (game_data["zh"].get("items") or {})
-    en_items = (game_data["en"].get("items") or {})
-    min_items = (min_data.get("items") or {})
+def _normalize_maxroll_items(raw_items, game_data):
+    """把 Maxroll 原始装备收成带词缀行的导入记录。"""
+    min_items = ((game_data.get("min") or {}).get("items") or {})
+    zh_items = ((game_data.get("zh") or {}).get("items") or {})
+    en_items = ((game_data.get("en") or {}).get("items") or {})
     affix_id_to_key = game_data["affix_id_to_key"]
     affix_desc_zh = game_data["affix_desc_zh"]
     affix_desc_en = game_data["affix_desc_en"]
-    zh_affixes = (game_data["zh"].get("affixes") or {})
-    en_affixes = (game_data["en"].get("affixes") or {})
-
-    raw_items = data.get("items") or {}
+    zh_affixes = ((game_data.get("zh") or {}).get("affixes") or {})
+    en_affixes = ((game_data.get("en") or {}).get("affixes") or {})
     norm_items = {}
-    for iid, item in raw_items.items():
+    for iid, item in (raw_items or {}).items():
         if not isinstance(item, dict):
             continue
         base_id = str(item.get("id") or "")
@@ -324,20 +339,9 @@ def parse_maxroll_profile(raw, fragment="", game_data=None):
         display_en = en_name or str(power.get("name") or "") or str(item.get("name") or "") or base_id
 
         sock_zh, sock_en = _format_maxroll_sockets(item.get("sockets"), zh_items, en_items)
-
-        aff_zh, aff_en = [], []
-        for entry in list(item.get("explicits") or ()) + list(item.get("tempered") or ()):
-            if not isinstance(entry, dict) or not entry.get("nid"):
-                continue
-            nid = int(entry["nid"])
-            akey = affix_id_to_key.get(nid, "")
-            dz = affix_desc_zh.get(nid) or (zh_affixes.get(akey) or {}).get("prefix") or ""
-            de = affix_desc_en.get(nid) or (en_affixes.get(akey) or {}).get("prefix") or akey
-            if dz and dz not in aff_zh:
-                aff_zh.append(dz)
-            if de and de not in aff_en:
-                aff_en.append(de)
-
+        rows_zh, rows_en, aff_zh, aff_en = _maxroll_item_affixes(
+            item, affix_id_to_key, affix_desc_zh, affix_desc_en, zh_affixes, en_affixes,
+        )
         norm_items[str(iid)] = {
             "id": base_id,
             "name": display_zh,
@@ -350,7 +354,31 @@ def parse_maxroll_profile(raw, fragment="", game_data=None):
             "sockets_en": sock_en,
             "affixes_zh": tuple(aff_zh),
             "affixes_en": tuple(aff_en),
+            "affix_rows_zh": rows_zh,
+            "affix_rows_en": rows_en,
         }
+    return norm_items
+
+
+def parse_maxroll_profile(raw, fragment="", game_data=None):
+    """Parse Maxroll planner JSON envelope into normalized (title, profiles, items)."""
+    envelope = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    data = envelope["data"]
+    if isinstance(data, str):
+        data = json.loads(data)
+    raw_profiles = data["profiles"]
+    if not isinstance(raw_profiles, list) or not raw_profiles or not all(isinstance(p, dict) for p in raw_profiles):
+        raise ValueError("Empty or invalid Maxroll profiles")
+
+    if game_data is None:
+        game_data = _load_maxroll_game_data()
+
+    min_data = game_data["min"]
+    zh_items = (game_data["zh"].get("items") or {})
+    en_items = (game_data["en"].get("items") or {})
+    min_items = (min_data.get("items") or {})
+    raw_items = data.get("items") or {}
+    norm_items = _normalize_maxroll_items(raw_items, game_data)
 
     default_idx = int(data.get("activeProfile") or 0)
     frag = str(fragment or "").strip().lstrip("#")

@@ -42,7 +42,7 @@ class D2CoreNumericKeyTests(unittest.TestCase):
 
         with patch.object(d2core, "public_client", return_value=(("env", "app", "1", "secret"), (None, None))):
             with patch.object(d2core, "read", side_effect=fake_read):
-                with patch.object(d2core, "_load_affix_names", return_value={}):
+                with patch.object(d2core, "_load_affix_catalog", return_value={}):
                     with patch.object(d2core, "_load_socket_names", return_value={}):
                         with patch.object(d2core, "_load_talisman_names", return_value={}):
                             title, profiles, items = d2core.fetch_d2core(

@@ -59,6 +59,29 @@ NORMAL_PRIORITY_CLASS = 0x00000020
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 WORLD_DETAIL_MIN_ZOOM = 0.38
 HELLTIDE_MARKER_KINDS = {"worm", "chest_mystery", "chest_steel", "helltide_event", "ritual"}
+SIDEBAR_PILL_TEXT_WIDTH_FRAC = 0.12
+SIDEBAR_AFFIX_SIZE_RATIO = 0.72
+SIDEBAR_AFFIX_MIN_SIZE = 6
+SIDEBAR_AFFIX_LINE_RATIO = 1.12
+SIDEBAR_AFFIX_GAP = 1
+SIDEBAR_AFFIX_COLOR = "#d8cfc4"
+SIDEBAR_MASTERWORK_COLOR = "#ffd266"
+SIDEBAR_TEMPER_MARK_COLOR = "#c4b49a"
+SIDEBAR_TEMPER_MARK_RATIO = 0.70
+SIDEBAR_TEMPER_MARK_GAP = 3
+SIDEBAR_TEMPER_TOP_RATIO = 0.28
+SIDEBAR_TEMPER_BASE_RATIO = 0.22
+SIDEBAR_TEMPER_STEM_RATIO = 0.28
+SIDEBAR_TEMPER_BASE_INSET = 0.12
+SIDEBAR_MARK_MIN_PX = 1
+SIDEBAR_TEXT_SHADOW = "#0f0b0a"
+SIDEBAR_TOOLTIP_PAD = 6
+SIDEBAR_LEFT_SLOT_Y = (.113, .201, .283, .372, .459, .557)
+SIDEBAR_RIGHT_SLOT_Y = (.206, .292, .379, .557)
+SIDEBAR_EXTRA_SLOT_Y = (.440, .486)
+SIDEBAR_LEFT_X_FRAC = .360
+SIDEBAR_RIGHT_X_FRAC = .088
+SIDEBAR_EXTRA_X_FRAC = .018
 
 USER32 = ct.WinDLL("user32", use_last_error=True)
 KERNEL32 = ct.WinDLL("kernel32", use_last_error=True)
@@ -708,153 +731,208 @@ class Overlay:
             self.surface.draw_text(tx + 1, ty + 1, label, "#0f0b0a", size, anchor="nw")
             self.surface.draw_text(tx, ty, label, "#efe7dc", size, anchor="nw")
 
+    def _sidebar_overlaps_tooltip(self, px0, py0, px1, py1, tooltip_box):
+        if not tooltip_box:
+            return False
+        bx, by, bw, bh = tooltip_box
+        pad = SIDEBAR_TOOLTIP_PAD
+        return not (px1 < bx - pad or px0 > bx + bw + pad or py1 < by - pad or py0 > by + bh + pad)
+
+    def _fit_overlay_text(self, text, base_size, max_w, min_size):
+        cur = base_size
+        while cur > min_size and self.surface.measure_text(text, cur)[0] > max_w:
+            cur -= 1
+        return cur
+
+    def _draw_shadow_text(self, x, y, text, fill, size, anchor="nw"):
+        self.surface.draw_text(x + 1, y + 1, text, SIDEBAR_TEXT_SHADOW, size, anchor=anchor)
+        self.surface.draw_text(x, y, text, fill, size, anchor=anchor)
+
+    def _draw_temper_mark(self, x, y, size):
+        """用小铁砧块表示回火词缀。"""
+        mark = max(SIDEBAR_AFFIX_MIN_SIZE, round(size * SIDEBAR_TEMPER_MARK_RATIO))
+        top_h = max(SIDEBAR_MARK_MIN_PX, round(mark * SIDEBAR_TEMPER_TOP_RATIO))
+        base_h = max(SIDEBAR_MARK_MIN_PX, round(mark * SIDEBAR_TEMPER_BASE_RATIO))
+        stem_w = max(SIDEBAR_MARK_MIN_PX, round(mark * SIDEBAR_TEMPER_STEM_RATIO))
+        self.surface.draw_rect(x, y, x + mark, y + top_h, fill=SIDEBAR_TEMPER_MARK_COLOR)
+        stem_x = x + (mark - stem_w) * 0.5
+        self.surface.draw_rect(stem_x, y + top_h, stem_x + stem_w, y + mark - base_h, fill=SIDEBAR_TEMPER_MARK_COLOR)
+        inset = mark * SIDEBAR_TEMPER_BASE_INSET
+        self.surface.draw_rect(x + inset, y + mark - base_h, x + mark - inset, y + mark, fill=SIDEBAR_TEMPER_MARK_COLOR)
+        return mark
+
+    def _sidebar_affix_metrics(self, affix_rows, size, max_text_w):
+        affix_size = max(SIDEBAR_AFFIX_MIN_SIZE, round(size * SIDEBAR_AFFIX_SIZE_RATIO))
+        min_affix = SIDEBAR_AFFIX_MIN_SIZE
+        mark_w = max(SIDEBAR_AFFIX_MIN_SIZE, round(affix_size * SIDEBAR_TEMPER_MARK_RATIO))
+        lines = []
+        max_w = 0
+        total_h = 0
+        for row in affix_rows or ():
+            if not isinstance(row, dict) or not row.get("name"):
+                continue
+            name = row["name"]
+            extra = (mark_w + SIDEBAR_TEMPER_MARK_GAP) if row.get("tempered") else 0
+            font = self._fit_overlay_text(name, affix_size, max(1, max_text_w - extra), min_affix)
+            tw, th = self.surface.measure_text(name, font)
+            line_h = max(round(font * SIDEBAR_AFFIX_LINE_RATIO), th)
+            lines.append((name, font, line_h, extra, bool(row.get("tempered")), bool(row.get("masterwork"))))
+            max_w = max(max_w, tw + extra)
+            total_h += line_h + SIDEBAR_AFFIX_GAP
+        if lines:
+            total_h -= SIDEBAR_AFFIX_GAP
+        return lines, max_w, total_h
+
+    def _draw_slot_affixes(self, tx, ty, lines):
+        for name, font, line_h, extra, tempered, masterwork in lines:
+            color = SIDEBAR_MASTERWORK_COLOR if masterwork else SIDEBAR_AFFIX_COLOR
+            text_x = tx
+            if tempered:
+                mark = self._draw_temper_mark(tx, ty + max(0, (line_h - extra) * 0.5), font)
+                text_x = tx + mark + SIDEBAR_TEMPER_MARK_GAP
+            self._draw_shadow_text(text_x, ty, name, color, font, anchor="nw")
+            ty += line_h + SIDEBAR_AFFIX_GAP
+        return ty
+
+    def _draw_slot_pill(self, anchor_x, cy, row, size, height, tooltip_box, align_right=False):
+        slot_lbl, line1, gem_line, rarity = row[:4]
+        affix_rows = row[4] if len(row) > 4 else ()
+        if rarity == "empty":
+            return
+        rarity_colors = {
+            "mythic": ("#ef76ff", "#f49bff"),
+            "unique": ("#ffd266", "#ffd87d"),
+            "legendary": ("#ff8c2b", "#ff9e42"),
+            "empty": ("#4a423b", "#6e655d"),
+        }
+        sub_size = max(7, round(size * .86))
+        min_f1 = max(7, round(size * .72))
+        min_f2 = max(6, round(sub_size * .75))
+        pad_x = max(5, round(size * .45))
+        pad_y = max(3, round(size * .30))
+        bar_w = max(2, round(size * .22))
+        bar_gap = max(4, round(size * .32))
+        max_text_w = max(48, round(height * SIDEBAR_PILL_TEXT_WIDTH_FRAC))
+        prefix = f"{slot_lbl} · "
+        gem_txt = gem_line[len(prefix):] if gem_line.startswith(prefix) else gem_line
+        f1 = self._fit_overlay_text(line1, size, max_text_w, min_f1)
+        f2 = self._fit_overlay_text(gem_txt, sub_size, max_text_w, min_f2)
+        w1, h1 = self.surface.measure_text(line1, f1)
+        w2, h2 = self.surface.measure_text(gem_txt, f2)
+        affix_lines, affix_w, affix_h = self._sidebar_affix_metrics(affix_rows, size, max_text_w)
+        line_h1 = max(round(f1 * 1.20), h1)
+        line_h2 = max(round(f2 * 1.18), h2)
+        pill_w = pad_x * 2 + bar_w + bar_gap + max(w1, w2, affix_w)
+        pill_h = pad_y * 2 + line_h1 + line_h2 + 2
+        if affix_lines:
+            pill_h += SIDEBAR_AFFIX_GAP + affix_h
+        px0 = (anchor_x - pill_w) if align_right else anchor_x
+        px1 = px0 + pill_w
+        py0 = round(cy - pill_h * 0.5)
+        py1 = py0 + pill_h
+        if self._sidebar_overlaps_tooltip(px0, py0, px1, py1, tooltip_box):
+            return
+        bar_col, text_col = rarity_colors.get(rarity, ("#c7beb5", "#e8dfd6"))
+        self.surface.draw_rect(px0, py0, px1, py1, fill="#CC110E0D", outline="#4A3D32", width=1)
+        bx0 = (px1 - pad_x - bar_w) if align_right else (px0 + pad_x * .6)
+        self.surface.draw_rect(bx0, py0 + pad_y, bx0 + bar_w, py1 - pad_y, fill=bar_col)
+        tx = (px0 + pad_x) if align_right else (bx0 + bar_w + bar_gap)
+        if gem_txt in {"无镶嵌", "No gem", slot_lbl}:
+            gem_col = "#8e847b"
+        elif " + " in gem_txt:
+            gem_col = "#9be3ff"
+        else:
+            gem_col = "#d6e8c8"
+        ty1 = py0 + pad_y
+        ty2 = ty1 + line_h1 + 1
+        self._draw_shadow_text(tx, ty1, line1, text_col, f1)
+        self._draw_shadow_text(tx, ty2, gem_txt, gem_col, f2)
+        if affix_lines:
+            self._draw_slot_affixes(tx, ty2 + line_h2 + SIDEBAR_AFFIX_GAP, affix_lines)
+
+    def _draw_sidebar_equip(self, width, height, size, panel_data, tooltip_box):
+        left_rows = panel_data.get("left") or ()
+        right_rows = panel_data.get("right") or ()
+        if not left_rows and not right_rows:
+            return
+        left_x = round(width - height * SIDEBAR_LEFT_X_FRAC)
+        for y_frac, row in zip(SIDEBAR_LEFT_SLOT_Y, left_rows):
+            self._draw_slot_pill(left_x, round(height * y_frac), row, size, height, tooltip_box, align_right=False)
+        right_x = round(width - height * SIDEBAR_RIGHT_X_FRAC)
+        for y_frac, row in zip(SIDEBAR_RIGHT_SLOT_Y, right_rows[:4]):
+            self._draw_slot_pill(right_x, round(height * y_frac), row, size, height, tooltip_box, align_right=True)
+        extra_right_x = round(width - height * SIDEBAR_EXTRA_X_FRAC)
+        for y_frac, row in zip(SIDEBAR_EXTRA_SLOT_Y, right_rows[4:]):
+            self._draw_slot_pill(extra_right_x, round(height * y_frac), row, size, height, tooltip_box, align_right=True)
+
+    def _wrap_sidebar_charm(self, text, is_center=False):
+        text = str(text or "").strip()
+        if not text:
+            return ()
+        if any(ord(ch) > 127 for ch in text):
+            limit = 9 if is_center else 6
+            return (text,) if len(text) <= limit else (text[:limit], text[limit:limit * 2])
+        limit = 15 if is_center else 11
+        if len(text) <= limit or " " not in text:
+            return (text,)
+        words = text.split()
+        mid = len(words) // 2
+        return (" ".join(words[:mid]), " ".join(words[mid:]))
+
+    def _draw_sidebar_talisman(self, width, height, size, panel_data, tooltip_box):
+        talismans = panel_data.get("talismans") or ()
+        if not talismans:
+            return
+        t_size = max(7, round(size * .86))
+        min_ts = max(6, round(t_size * .72))
+        pad_x = max(5, round(t_size * .42))
+        pad_y = max(2, round(t_size * .22))
+        max_w = max(52, round(height * .102))
+        quality_colors = {
+            "mythic": "#ef76ff",
+            "set": "#48e660",
+            "unique": "#ffd29d",
+            "legendary": "#ff9438",
+            "rare": "#ffe45e",
+            "magic": "#6ea8ff",
+        }
+        anchors = (
+            (width - height * .326, height * .398),
+            (width - height * .326, height * .270),
+            (width - height * .203, height * .338),
+            (width - height * .203, height * .483),
+            (width - height * .326, height * .548),
+            (width - height * .450, height * .488),
+            (width - height * .450, height * .342),
+        )
+        for idx, ((name, quality), (cx, y0)) in enumerate(zip(talismans[:7], anchors)):
+            lines = self._wrap_sidebar_charm(name, is_center=(idx == 0))
+            if not lines:
+                continue
+            fs = min(self._fit_overlay_text(ln, t_size, max_w, min_ts) for ln in lines)
+            widths_heights = [self.surface.measure_text(ln, fs) for ln in lines]
+            text_w = max(wh[0] for wh in widths_heights)
+            line_h = max(round(fs * 1.15), max(wh[1] for wh in widths_heights))
+            pill_w = text_w + pad_x * 2
+            pill_h = len(lines) * line_h + pad_y * 2
+            px0 = round(cx - pill_w * 0.5)
+            py0 = round(y0)
+            if self._sidebar_overlaps_tooltip(px0, py0, px0 + pill_w, py0 + pill_h, tooltip_box):
+                continue
+            col = quality_colors.get(str(quality or "").strip().lower(), "#d8cfc4")
+            self.surface.draw_rect(px0, py0, px0 + pill_w, py0 + pill_h, fill="#D8120F0E", outline=col, width=1)
+            for ln_idx, ln in enumerate(lines):
+                ly = py0 + pad_y + ln_idx * line_h
+                self._draw_shadow_text(cx, ly, ln, col, fs, anchor="n")
+
     def _draw_sidebar_build(self, width, height, size, tab_kind, panel_data, tooltip_box=None):
         if not isinstance(panel_data, dict):
             return
-
-        def _overlaps_tooltip(px0, py0, px1, py1):
-            if not tooltip_box:
-                return False
-            bx, by, bw, bh = tooltip_box
-            return not (px1 < bx - 6 or px0 > bx + bw + 6 or py1 < by - 6 or py0 > by + bh + 6)
-
-        def _fit_text_size(text, base_size, max_w, min_size):
-            cur = base_size
-            while cur > min_size and self.surface.measure_text(text, cur)[0] > max_w:
-                cur -= 1
-            return cur
-
         if tab_kind == "equip":
-            left_rows = panel_data.get("left") or ()
-            right_rows = panel_data.get("right") or ()
-            if not left_rows and not right_rows:
-                return
-            rarity_colors = {
-                "mythic": ("#ef76ff", "#f49bff"),
-                "unique": ("#ffd266", "#ffd87d"),
-                "legendary": ("#ff8c2b", "#ff9e42"),
-                "empty": ("#4a423b", "#6e655d"),
-            }
-            sub_size = max(7, round(size * .86))
-            min_f1 = max(7, round(size * .72))
-            min_f2 = max(6, round(sub_size * .75))
-            pad_x = max(5, round(size * .45))
-            pad_y = max(3, round(size * .30))
-            bar_w = max(2, round(size * .22))
-            bar_gap = max(4, round(size * .32))
-            max_text_w = max(48, round(height * .086))
-
-            def _compact_gem(slot_lbl, gem_line):
-                prefix = f"{slot_lbl} · "
-                return gem_line[len(prefix):] if gem_line.startswith(prefix) else gem_line
-
-            def _draw_slot_pill(anchor_x, cy, row, align_right=False):
-                slot_lbl, line1, gem_line, rarity = row
-                if rarity == "empty":
-                    return
-                gem_txt = _compact_gem(slot_lbl, gem_line)
-                f1 = _fit_text_size(line1, size, max_text_w, min_f1)
-                f2 = _fit_text_size(gem_txt, sub_size, max_text_w, min_f2)
-                w1, h1 = self.surface.measure_text(line1, f1)
-                w2, h2 = self.surface.measure_text(gem_txt, f2)
-                line_h1 = max(round(f1 * 1.20), h1)
-                line_h2 = max(round(f2 * 1.18), h2)
-                pill_w = pad_x * 2 + bar_w + bar_gap + max(w1, w2)
-                pill_h = pad_y * 2 + line_h1 + line_h2 + 2
-                px0 = (anchor_x - pill_w) if align_right else anchor_x
-                px1 = px0 + pill_w
-                py0 = round(cy - pill_h * 0.5)
-                py1 = py0 + pill_h
-                if _overlaps_tooltip(px0, py0, px1, py1):
-                    return
-                bar_col, text_col = rarity_colors.get(rarity, ("#c7beb5", "#e8dfd6"))
-                self.surface.draw_rect(px0, py0, px1, py1, fill="#CC110E0D", outline="#4A3D32", width=1)
-                bx0 = (px1 - pad_x - bar_w) if align_right else (px0 + pad_x * .6)
-                self.surface.draw_rect(bx0, py0 + pad_y, bx0 + bar_w, py1 - pad_y, fill=bar_col)
-                tx = (px0 + pad_x) if align_right else (bx0 + bar_w + bar_gap)
-                if gem_txt in {"无镶嵌", "No gem", slot_lbl}:
-                    gem_col = "#8e847b"
-                elif " + " in gem_txt:
-                    gem_col = "#9be3ff"
-                else:
-                    gem_col = "#d6e8c8"
-                ty1 = py0 + pad_y
-                ty2 = ty1 + line_h1 + 1
-                self.surface.draw_text(tx + 1, ty1 + 1, line1, "#0f0b0a", f1, anchor="nw")
-                self.surface.draw_text(tx, ty1, line1, text_col, f1, anchor="nw")
-                self.surface.draw_text(tx + 1, ty2 + 1, gem_txt, "#0f0b0a", f2, anchor="nw")
-                self.surface.draw_text(tx, ty2, gem_txt, gem_col, f2, anchor="nw")
-
-            left_x = round(width - height * .360)
-            for y_frac, row in zip((.113, .201, .283, .372, .459, .557), left_rows):
-                _draw_slot_pill(left_x, round(height * y_frac), row, align_right=False)
-
-            right_x = round(width - height * .088)
-            for y_frac, row in zip((.206, .292, .379, .557), right_rows):
-                _draw_slot_pill(right_x, round(height * y_frac), row, align_right=True)
+            self._draw_sidebar_equip(width, height, size, panel_data, tooltip_box)
             return
-
         if tab_kind == "talisman":
-            talismans = panel_data.get("talismans") or ()
-            if not talismans:
-                return
-            t_size = max(7, round(size * .86))
-            min_ts = max(6, round(t_size * .72))
-            pad_x = max(5, round(t_size * .42))
-            pad_y = max(2, round(t_size * .22))
-            max_w = max(52, round(height * .102))
-
-            def _wrap_charm(text, is_center=False):
-                text = str(text or "").strip()
-                if not text:
-                    return ()
-                if any(ord(ch) > 127 for ch in text):
-                    limit = 9 if is_center else 6
-                    return (text,) if len(text) <= limit else (text[:limit], text[limit:limit * 2])
-                limit = 15 if is_center else 11
-                if len(text) <= limit or " " not in text:
-                    return (text,)
-                words = text.split()
-                mid = len(words) // 2
-                return (" ".join(words[:mid]), " ".join(words[mid:]))
-
-            quality_colors = {
-                "mythic": "#ef76ff",
-                "set": "#48e660",
-                "unique": "#ffd29d",
-                "legendary": "#ff9438",
-                "rare": "#ffe45e",
-                "magic": "#6ea8ff",
-            }
-            anchors = (
-                (width - height * .326, height * .398),
-                (width - height * .326, height * .270),
-                (width - height * .203, height * .338),
-                (width - height * .203, height * .483),
-                (width - height * .326, height * .548),
-                (width - height * .450, height * .488),
-                (width - height * .450, height * .342),
-            )
-            for idx, ((name, quality), (cx, y0)) in enumerate(zip(talismans[:7], anchors)):
-                lines = _wrap_charm(name, is_center=(idx == 0))
-                if not lines:
-                    continue
-                fs = min(_fit_text_size(ln, t_size, max_w, min_ts) for ln in lines)
-                widths_heights = [self.surface.measure_text(ln, fs) for ln in lines]
-                text_w = max(wh[0] for wh in widths_heights)
-                line_h = max(round(fs * 1.15), max(wh[1] for wh in widths_heights))
-                pill_w = text_w + pad_x * 2
-                pill_h = len(lines) * line_h + pad_y * 2
-                px0 = round(cx - pill_w * 0.5)
-                py0 = round(y0)
-                if _overlaps_tooltip(px0, py0, px0 + pill_w, py0 + pill_h):
-                    continue
-                col = quality_colors.get(str(quality or "").strip().lower(), "#d8cfc4")
-                self.surface.draw_rect(px0, py0, px0 + pill_w, py0 + pill_h, fill="#D8120F0E", outline=col, width=1)
-                for ln_idx, ln in enumerate(lines):
-                    ly = py0 + pad_y + ln_idx * line_h
-                    self.surface.draw_text(cx + 1, ly + 1, ln, "#0f0b0a", fs, anchor="n")
-                    self.surface.draw_text(cx, ly, ln, col, fs, anchor="n")
+            self._draw_sidebar_talisman(width, height, size, panel_data, tooltip_box)
 
     def render(self, bounds, markers):
         if not bounds:
