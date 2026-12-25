@@ -3,8 +3,16 @@ import ctypes as ct
 from ctypes import wintypes as wt
 import logging
 import sys
+import time
 
 import numpy as np
+
+from dxgi_hdr import (
+    crop_mapped_fp16_to_bgra,
+    is_hdr_color_space,
+    query_sdr_white_nits,
+    scrgb_sdr_scale,
+)
 
 BGRA_STRIDE = 4
 COM_RELEASE_INDEX = 2
@@ -13,6 +21,8 @@ DXGI_FACTORY1_ENUM_ADAPTERS1 = 12
 DXGI_ADAPTER_ENUM_OUTPUTS = 7
 DXGI_OUTPUT_GET_DESC = 7
 DXGI_OUTPUT1_DUPLICATE_OUTPUT = 22
+DXGI_OUTPUT5_DUPLICATE_OUTPUT1 = 26
+DXGI_OUTPUT6_GET_DESC1 = 27
 DXGI_DUPLICATION_ACQUIRE_NEXT_FRAME = 8
 DXGI_DUPLICATION_RELEASE_FRAME = 14
 D3D11_DEVICE_CREATE_TEXTURE2D = 5
@@ -26,6 +36,7 @@ D3D11_SDK_VERSION = 7
 D3D11_USAGE_STAGING = 3
 D3D11_CPU_ACCESS_READ = 0x20000
 D3D11_MAP_READ = 1
+DXGI_FORMAT_R16G16B16A16_FLOAT = 10
 DXGI_FORMAT_B8G8R8A8_UNORM = 87
 DXGI_FORMAT_B8G8R8A8_UNORM_SRGB = 91
 DXGI_MODE_ROTATION_UNSPECIFIED = 0
@@ -43,11 +54,16 @@ FIRST_FRAME_ATTEMPTS = 8
 FIRST_FRAME_TIMEOUT_MS = 50
 MAX_ADAPTERS = 16
 MAX_OUTPUTS = 16
-SUPPORTED_FORMATS = frozenset((DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB))
+WHITE_LEVEL_REFRESH_S = 1.0
+DUPLICATE_FORMATS = (DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM)
+SDR_FORMATS = frozenset((DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB))
+SUPPORTED_FORMATS = frozenset(SDR_FORMATS | {DXGI_FORMAT_R16G16B16A16_FLOAT})
 IDENTITY_ROTATIONS = frozenset((DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_MODE_ROTATION_IDENTITY))
 
 IID_IDXGIFactory1 = "770aae78-f26f-4dba-a829-253c83d1b387"
 IID_IDXGIOutput1 = "00cddea8-939b-4b83-a340-a685226666cc"
+IID_IDXGIOutput5 = "80a07424-ab52-42eb-833c-0c42fd282d98"
+IID_IDXGIOutput6 = "068346e8-aaec-4b84-add7-137f513f77a1"
 IID_ID3D11Texture2D = "6f15aaf2-d208-4e89-9ab4-489535d34f9c"
 
 
@@ -125,6 +141,27 @@ class DXGI_OUTPUT_DESC(ct.Structure):
         ("AttachedToDesktop", wt.BOOL),
         ("Rotation", wt.UINT),
         ("Monitor", wt.HMONITOR),
+    ]
+
+
+class DXGI_OUTPUT_DESC1(ct.Structure):
+    """带色彩空间的显示器输出描述。"""
+
+    _fields_ = [
+        ("DeviceName", wt.WCHAR * 32),
+        ("DesktopCoordinates", wt.RECT),
+        ("AttachedToDesktop", wt.BOOL),
+        ("Rotation", wt.UINT),
+        ("Monitor", wt.HMONITOR),
+        ("BitsPerColor", wt.UINT),
+        ("ColorSpace", wt.UINT),
+        ("RedPrimary", ct.c_float * 2),
+        ("GreenPrimary", ct.c_float * 2),
+        ("BluePrimary", ct.c_float * 2),
+        ("WhitePoint", ct.c_float * 2),
+        ("MinLuminance", ct.c_float),
+        ("MaxLuminance", ct.c_float),
+        ("MaxFullFrameLuminance", ct.c_float),
     ]
 
 
@@ -221,6 +258,11 @@ class DxgiCapture:
         self._output_box = None
         self._adapter_index = None
         self._output_index = None
+        self._output_name = None
+        self._hdr = False
+        self._color_space = None
+        self._sdr_white_nits = None
+        self._white_checked_at = 0.0
         self._slots = [None, None]
         self._active = 0
         self._size = (0, 0)
@@ -231,6 +273,8 @@ class DxgiCapture:
         self._ole32 = None
         self._iid_factory1 = None
         self._iid_output1 = None
+        self._iid_output5 = None
+        self._iid_output6 = None
         self._iid_texture2d = None
 
     def open(self):
@@ -265,6 +309,8 @@ class DxgiCapture:
         rect = (left, top, width, height)
         try:
             if not self._ensure_output(left, top, width, height):
+                return None
+            if not self._refresh_white_level():
                 return None
             return self._grab_duplicated(rect)
         except Exception as exc:
@@ -308,6 +354,8 @@ class DxgiCapture:
         self._ole32.CoInitializeEx.argtypes = (ct.c_void_p, wt.DWORD)
         self._iid_factory1 = _guid(IID_IDXGIFactory1)
         self._iid_output1 = _guid(IID_IDXGIOutput1)
+        self._iid_output5 = _guid(IID_IDXGIOutput5)
+        self._iid_output6 = _guid(IID_IDXGIOutput6)
         self._iid_texture2d = _guid(IID_ID3D11Texture2D)
 
     def _init_com(self):
@@ -428,28 +476,17 @@ class DxgiCapture:
             if _failed(hr) or not output.value:
                 self.last_error = _hr_code(hr)
                 return False
-            output1 = _query_interface(output.value, self._iid_output1)
-            if not output1:
-                self.last_error = "IDXGIOutput1 unavailable"
-                return False
             if not self._create_device(adapter.value):
-                _release(output1)
                 return False
-            duplication = ct.c_void_p()
-            hr = _com_call(
-                output1,
-                DXGI_OUTPUT1_DUPLICATE_OUTPUT,
-                ct.c_long,
-                (ct.c_void_p, ct.POINTER(ct.c_void_p)),
-                self._device,
-                ct.byref(duplication),
-            )
-            _release(output1)
-            if _failed(hr) or not duplication.value:
-                self.last_error = _hr_code(hr)
+            duplication = self._duplicate_desktop(output.value)
+            if not duplication:
                 self._release_device()
                 return False
-            self._duplication = duplication.value
+            if not self._prepare_output_color(output.value):
+                _release(duplication)
+                self._release_device()
+                return False
+            self._duplication = duplication
             self._adapter_index = adapter_index
             self._output_index = output_index
             self._output_box = desktop
@@ -498,6 +535,139 @@ class DxgiCapture:
         self._context = context.value
         return True
 
+    def _duplicate_desktop(self, output):
+        duplication = self._duplicate_output1(output)
+        if duplication:
+            return duplication
+        return self._duplicate_output(output)
+
+    def _duplicate_output1(self, output):
+        output5 = _query_interface(output, self._iid_output5)
+        if not output5:
+            return None
+        duplication = ct.c_void_p()
+        formats = (wt.UINT * len(DUPLICATE_FORMATS))(*DUPLICATE_FORMATS)
+        try:
+            hr = _com_call(
+                output5,
+                DXGI_OUTPUT5_DUPLICATE_OUTPUT1,
+                ct.c_long,
+                (ct.c_void_p, wt.UINT, wt.UINT, ct.POINTER(wt.UINT), ct.POINTER(ct.c_void_p)),
+                self._device,
+                0,
+                len(DUPLICATE_FORMATS),
+                formats,
+                ct.byref(duplication),
+            )
+            if _failed(hr) or not duplication.value:
+                logging.info(
+                    "[D4Tools][Capture] DuplicateOutput1 失败 hr=0x%08X，改用 DuplicateOutput",
+                    _hr_code(hr),
+                )
+                return None
+            return duplication.value
+        finally:
+            _release(output5)
+
+    def _duplicate_output(self, output):
+        output1 = _query_interface(output, self._iid_output1)
+        if not output1:
+            self.last_error = "IDXGIOutput1 unavailable"
+            return None
+        duplication = ct.c_void_p()
+        try:
+            hr = _com_call(
+                output1,
+                DXGI_OUTPUT1_DUPLICATE_OUTPUT,
+                ct.c_long,
+                (ct.c_void_p, ct.POINTER(ct.c_void_p)),
+                self._device,
+                ct.byref(duplication),
+            )
+            if _failed(hr) or not duplication.value:
+                self.last_error = _hr_code(hr)
+                return None
+            return duplication.value
+        finally:
+            _release(output1)
+
+    def _prepare_output_color(self, output):
+        desc = DXGI_OUTPUT_DESC()
+        hr = _com_call(
+            output,
+            DXGI_OUTPUT_GET_DESC,
+            ct.c_long,
+            (ct.POINTER(DXGI_OUTPUT_DESC),),
+            ct.byref(desc),
+        )
+        if _failed(hr):
+            self.last_error = _hr_code(hr)
+            return False
+        previous = (self._hdr, self._sdr_white_nits, self._color_space)
+        self._output_name = desc.DeviceName
+        self._color_space = self._read_color_space(output)
+        nits = query_sdr_white_nits(self._output_name)
+        hdr_space = self._color_space is not None and is_hdr_color_space(self._color_space)
+        self._hdr = bool(hdr_space or (self._color_space is None and nits is not None))
+        self._sdr_white_nits = nits if self._hdr else None
+        self._white_checked_at = time.monotonic()
+        logging.info(
+            "[D4Tools][Capture] DXGI 色彩更新 hdr=%s->%s colorSpace=%s->%s sdrWhiteNits=%s->%s device=%s",
+            previous[0],
+            self._hdr,
+            previous[2],
+            self._color_space,
+            previous[1],
+            self._sdr_white_nits,
+            self._output_name,
+        )
+        if self._hdr and self._sdr_white_nits is None:
+            self.last_error = "HDR SDR white level unavailable"
+            self._mark_failed(self.last_error)
+            return False
+        return True
+
+    def _read_color_space(self, output):
+        output6 = _query_interface(output, self._iid_output6)
+        if not output6:
+            return None
+        desc = DXGI_OUTPUT_DESC1()
+        try:
+            hr = _com_call(
+                output6,
+                DXGI_OUTPUT6_GET_DESC1,
+                ct.c_long,
+                (ct.POINTER(DXGI_OUTPUT_DESC1),),
+                ct.byref(desc),
+            )
+            if _failed(hr):
+                return None
+            return int(desc.ColorSpace)
+        finally:
+            _release(output6)
+
+    def _refresh_white_level(self):
+        if not self._hdr:
+            return True
+        now = time.monotonic()
+        if now - self._white_checked_at < WHITE_LEVEL_REFRESH_S:
+            return self._sdr_white_nits is not None
+        previous = self._sdr_white_nits
+        nits = query_sdr_white_nits(self._output_name)
+        self._white_checked_at = now
+        if nits is None:
+            return previous is not None
+        if previous != nits:
+            logging.info(
+                "[D4Tools][Capture] SDR 白点更新 sdrWhiteNits=%s->%s device=%s",
+                previous,
+                nits,
+                self._output_name,
+            )
+            self._sdr_white_nits = nits
+            self._has_frame = False
+        return True
+
     def _grab_duplicated(self, rect):
         left, top, width, height = rect
         timeout = FIRST_FRAME_TIMEOUT_MS if not self._has_frame else ACQUIRE_TIMEOUT_MS
@@ -542,15 +712,25 @@ class DxgiCapture:
             self.last_error = code
             self._mark_failed(f"AcquireNextFrame 0x{code:08X}")
             return None
+        copied = None
+        reuse = False
+        hdr_unusable = False
         try:
             if info.LastPresentTime == 0 and self._has_frame and self._last_rect == (left, top, width, height):
-                return self._slots[self._active]
-            copied = self._copy_resource_crop(resource.value, left, top, width, height)
-            if copied is None:
-                return None
-            self._has_frame = True
-            self._last_rect = (left, top, width, height)
-            return copied
+                reuse = True
+            else:
+                copied = self._copy_resource_crop(resource.value, left, top, width, height)
+                if copied is None:
+                    hdr_unusable = bool(
+                        self.last_error
+                        and (
+                            self.last_error == "HDR SDR white level unavailable"
+                            or str(self.last_error).startswith("HDR frame format ")
+                        )
+                    )
+                else:
+                    self._has_frame = True
+                    self._last_rect = (left, top, width, height)
         finally:
             _release(resource.value)
             if self._duplication:
@@ -560,6 +740,12 @@ class DxgiCapture:
                         "[D4Tools][Capture] DXGI ReleaseFrame 失败 hr=0x%08X",
                         _hr_code(release_hr),
                     )
+        if hdr_unusable:
+            self._mark_failed(self.last_error)
+            return None
+        if reuse:
+            return self._slots[self._active]
+        return copied
 
     def _copy_resource_crop(self, resource, left, top, width, height):
         texture = _query_interface(resource, self._iid_texture2d)
@@ -578,6 +764,9 @@ class DxgiCapture:
             if desc.Format not in SUPPORTED_FORMATS:
                 self.last_error = f"unsupported format {desc.Format}"
                 return None
+            if self._hdr and desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT:
+                self.last_error = f"HDR frame format {desc.Format} is clipped"
+                return None
             if not self._ensure_staging(desc.Width, desc.Height, desc.Format):
                 return None
             _com_call(
@@ -588,7 +777,7 @@ class DxgiCapture:
                 self._staging,
                 texture,
             )
-            return self._map_crop(desc.Width, desc.Height, left, top, width, height)
+            return self._map_crop(desc.Width, desc.Height, left, top, width, height, desc.Format)
         finally:
             _release(texture)
 
@@ -627,7 +816,7 @@ class DxgiCapture:
         self._staging_size = (width, height, fmt)
         return True
 
-    def _map_crop(self, desk_width, desk_height, left, top, width, height):
+    def _map_crop(self, desk_width, desk_height, left, top, width, height, fmt):
         mapped = D3D11_MAPPED_SUBRESOURCE()
         hr = _com_call(
             self._context,
@@ -649,7 +838,25 @@ class DxgiCapture:
             if src_x < 0 or src_y < 0 or src_x + width > desk_width or src_y + height > desk_height:
                 return None
             slot = self._next_slot(width, height)
-            crop_mapped_bgra(mapped.pData, mapped.RowPitch, desk_height, src_x, src_y, width, height, slot)
+            if fmt == DXGI_FORMAT_R16G16B16A16_FLOAT:
+                scale = scrgb_sdr_scale(self._hdr, self._sdr_white_nits)
+                if scale is None:
+                    self.last_error = "HDR SDR white level unavailable"
+                    return None
+                crop_mapped_fp16_to_bgra(
+                    mapped.pData,
+                    mapped.RowPitch,
+                    desk_width,
+                    desk_height,
+                    src_x,
+                    src_y,
+                    width,
+                    height,
+                    scale,
+                    slot,
+                )
+            else:
+                crop_mapped_bgra(mapped.pData, mapped.RowPitch, desk_height, src_x, src_y, width, height, slot)
             return slot
         finally:
             _com_call(
@@ -686,6 +893,11 @@ class DxgiCapture:
         self._output_box = None
         self._adapter_index = None
         self._output_index = None
+        self._output_name = None
+        self._hdr = False
+        self._color_space = None
+        self._sdr_white_nits = None
+        self._white_checked_at = 0.0
 
     def _release_device(self):
         if self._staging:
