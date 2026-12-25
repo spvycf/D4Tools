@@ -182,6 +182,20 @@ def overlay_capture_needed(overlay_visible, diagnose):
     return overlay_visible is None or overlay_visible.is_set()
 
 
+def capture_mode_text(strings, mode):
+    """Format the current capture backend for the control window."""
+    key = {"dxgi": "capture_mode_dxgi", "gdi": "capture_mode_gdi"}.get(mode, "capture_mode_unknown")
+    separator = "：" if strings["capture_mode"] == "采集模式" else ": "
+    return f"{strings['capture_mode']}{separator}{strings[key]}"
+
+
+def publish_capture_mode(diagnostic_state, capture):
+    """Share the last used capture mode with the UI thread."""
+    if diagnostic_state is None:
+        return
+    diagnostic_state["capture_mode"] = capture.active_mode or capture.backend
+
+
 def apply_process_priority(lower):
     """Drop D4Tools below the game while recognition is active; restore otherwise."""
     priority = BELOW_NORMAL_PRIORITY_CLASS if lower else NORMAL_PRIORITY_CLASS
@@ -263,8 +277,10 @@ def work(
     gray_active = 0
     with (closing(skill_tracking), closing(ParagonTracking()) as paragon_tracking,
           ExitStack() as map_trackers, ScreenCapture() as capture):
+        publish_capture_mode(diagnostic_state, capture)
         while not stopping.is_set():
             started = time.monotonic()
+            publish_capture_mode(diagnostic_state, capture)
             try:
                 maps = map_updates.get_nowait()
             except queue.Empty:
@@ -363,6 +379,7 @@ def work(
                 continue
             left, top, width, height = bounds
             pixels = capture.grab(left, top, width, height)
+            publish_capture_mode(diagnostic_state, capture)
             if sample:
                 sample_diagnostics(diagnostic_state, pixels, capture.last_error)
             if pixels is None:
@@ -1665,6 +1682,8 @@ def main():
         row=len(hotkey_rows) + 1, column=0, columnspan=3,
         sticky="w", padx=GRID_PADX, pady=(GRID_PADY, 0),
     )
+    capture_mode_label = ttk.Label(main_panel)
+    capture_mode_label.pack(anchor="w", padx=section_padx, pady=(GRID_PADY, round(6 * dpi_scale)))
 
     overlay = Overlay(root)
     timer_store = EventTimerStore()
@@ -1858,6 +1877,7 @@ def main():
             hotkeys_status.configure(text=strings["hotkey_conflict"])
         else:
             hotkeys_status.configure(text="")
+        capture_mode_label.configure(text=capture_mode_text(strings, diagnostic_state.get("capture_mode")))
         for number, widget, text_builder in feature_entries:
             suffix = " " if widget is build_button else ""
             widget.configure(text=f"{number}. {text_builder(strings)}{suffix}")
@@ -2042,6 +2062,9 @@ def main():
         game, bounds, markers, key, *values = message
         build_info = active_build_aspects
         english = language.get() == "English"
+        capture_mode_label.configure(
+            text=capture_mode_text(TEXT[language.get()], diagnostic_state.get("capture_mode")),
+        )
         world_legend_added = False
         current_window = foreground()
         if not overlay_visible.is_set():

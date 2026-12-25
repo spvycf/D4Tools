@@ -368,9 +368,9 @@ def argb(color):
 
 
 class ScreenCapture:
-    """Capture desktop client regions via GDI BitBlt without CAPTUREBLT cursor flicker.
+    """Capture desktop client regions, preferring DXGI duplication and falling back to GDI.
 
-    Two DIB buffers swap each grab so the returned frame stays valid until the grab
+    Two buffers swap each grab so the returned frame stays valid until the grab
     after next, without allocating a fresh ``.copy()`` every frame.
     """
 
@@ -380,14 +380,68 @@ class ScreenCapture:
         self._slots = [None, None]  # each: (hbmp, old_bmp, array)
         self._active = 0
         self._size = (0, 0)
+        self._dxgi = None
+        self.backend = None
+        self.active_mode = None
+        self.last_error = None
 
     def __enter__(self):
-        self._src_dc = _get_dc(None)
-        self._mem_dc = _create_compatible_dc(self._src_dc)
+        self._start_dxgi()
+        if self._dxgi is None:
+            self._open_gdi()
         return self
 
     def __exit__(self, *_exc):
         self.close()
+
+    def _start_dxgi(self):
+        try:
+            from dxgi_capture import DxgiCapture
+            capture = DxgiCapture()
+            if capture.open():
+                self._dxgi = capture
+                previous = self.backend
+                self.backend = "dxgi"
+                logging.info("[D4Tools][Capture] 采集后端更新 backend=%s->dxgi", previous)
+                return
+            capture.close()
+            logging.info(
+                "[D4Tools][Capture] DXGI 不可用，改用 GDI lastError=%s",
+                capture.last_error,
+            )
+        except Exception:
+            logging.exception("[D4Tools][Capture] DXGI 启动失败，改用 GDI")
+        self._dxgi = None
+
+    def _ensure_gdi(self):
+        if self._src_dc and self._mem_dc:
+            return True
+        self._src_dc = _get_dc(None)
+        self._mem_dc = _create_compatible_dc(self._src_dc) if self._src_dc else None
+        if not self._src_dc or not self._mem_dc:
+            self.last_error = ct.get_last_error() or None
+            return False
+        return True
+
+    def _open_gdi(self):
+        if not self._ensure_gdi():
+            return False
+        previous = self.backend
+        self.backend = "gdi"
+        logging.info("[D4Tools][Capture] 采集后端更新 backend=%s->gdi", previous)
+        return True
+
+    def _set_active_mode(self, mode):
+        if self.active_mode != mode:
+            logging.info("[D4Tools][Capture] 当前采集模式更新 mode=%s->%s", self.active_mode, mode)
+            self.active_mode = mode
+
+    def _fallback_gdi(self, reason):
+        if self._dxgi is not None:
+            self._dxgi.close()
+            self._dxgi = None
+        logging.info("[D4Tools][Capture] 采集后端回退 reason=%s backend=dxgi->gdi", reason)
+        return self._open_gdi()
 
     def _release_slot(self, index):
         slot = self._slots[index]
@@ -443,7 +497,17 @@ class ScreenCapture:
     def grab(self, left, top, width, height):
         """Capture (left, top, width, height) into a BGRA uint8 ndarray, or None on transient failure."""
         self.last_error = None
-        if width <= 0 or height <= 0 or not self._src_dc or not self._mem_dc:
+        if width <= 0 or height <= 0:
+            return None
+        if self._dxgi is not None:
+            frame = self._dxgi.grab(left, top, width, height)
+            if frame is not None:
+                self._set_active_mode("dxgi")
+                return frame
+            self.last_error = self._dxgi.last_error
+            if self._dxgi.failed and not self._fallback_gdi(self._dxgi.last_error):
+                return None
+        if not self._ensure_gdi():
             return None
         if not self._ensure_dib(width, height):
             return None
@@ -465,9 +529,13 @@ class ScreenCapture:
         if not ok:
             return None
         _gdi_flush()
+        self._set_active_mode("gdi")
         return array
 
     def close(self):
+        if self._dxgi is not None:
+            self._dxgi.close()
+            self._dxgi = None
         self._release_dib()
         if self._mem_dc:
             _delete_dc(self._mem_dc)
@@ -475,6 +543,8 @@ class ScreenCapture:
         if self._src_dc:
             _release_dc(None, self._src_dc)
             self._src_dc = None
+        self.backend = None
+        self.active_mode = None
 
 
 def _overlay_wnd_proc(hwnd, msg, wparam, lparam):
