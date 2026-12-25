@@ -65,6 +65,15 @@ SIDEBAR_POWER_MIN_SIZE = 7
 SIDEBAR_GEM_SIZE_RATIO = 0.86
 SIDEBAR_GEM_MIN_SIZE = 7
 SIDEBAR_EMPTY_GEM_LABELS = frozenset({"无镶嵌", "No gem"})
+CLOSE_ACTION_MINIMIZE = "minimize"
+CLOSE_ACTION_QUIT = "quit"
+CLOSE_DIALOG_WRAP = 320
+CLOSE_DIALOG_PAD = 16
+CLOSE_DIALOG_GAP = 14
+CLOSE_DIALOG_BUTTON_GAP = 8
+CLOSE_DIALOG_OFFSET_X = 40
+CLOSE_DIALOG_OFFSET_Y = 60
+WINDOW_STATE_MINIMIZED = "iconic"
 SIDEBAR_AFFIX_SIZE_RATIO = 0.72
 SIDEBAR_AFFIX_MIN_SIZE = 6
 SIDEBAR_AFFIX_LINE_RATIO = 1.12
@@ -1058,6 +1067,70 @@ def asset_path(name):
     """Return the path to a bundled asset file."""
     base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
     return base / "assets" / name
+
+
+def window_is_minimized(root):
+    """窗口已缩到任务栏时，关闭请求直接退出。"""
+    try:
+        return str(root.state()) == WINDOW_STATE_MINIMIZED
+    except tk.TclError:
+        return False
+
+
+def ask_minimize_or_quit(parent, strings, dpi_scale=1.0):
+    """关闭按钮提示：最小化到任务栏，或直接关闭。取消则返回空。"""
+    choice = {"value": None}
+    dialog = tk.Toplevel(parent)
+    dialog.title(strings["close_title"])
+    dialog.transient(parent)
+    dialog.resizable(False, False)
+    body = ttk.Frame(dialog, padding=CLOSE_DIALOG_PAD)
+    body.pack(fill="both", expand=True)
+    ttk.Label(
+        body,
+        text=strings["close_prompt"],
+        wraplength=round(CLOSE_DIALOG_WRAP * dpi_scale),
+        justify="left",
+    ).pack(anchor="w")
+    actions = ttk.Frame(body)
+    actions.pack(fill="x", pady=(CLOSE_DIALOG_GAP, 0))
+
+    def pick(value):
+        choice["value"] = value
+        dialog.destroy()
+
+    ttk.Button(actions, text=strings["close_minimize"], command=lambda: pick(CLOSE_ACTION_MINIMIZE)).pack(side="left")
+    ttk.Button(
+        actions, text=strings["close_quit"], command=lambda: pick(CLOSE_ACTION_QUIT),
+    ).pack(side="left", padx=(CLOSE_DIALOG_BUTTON_GAP, 0))
+    ttk.Button(actions, text=strings["close_cancel"], command=dialog.destroy).pack(side="right")
+    dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+    dialog.update_idletasks()
+    dialog.geometry(
+        f"+{parent.winfo_rootx() + CLOSE_DIALOG_OFFSET_X}+{parent.winfo_rooty() + CLOSE_DIALOG_OFFSET_Y}"
+    )
+    dialog.grab_set()
+    dialog.focus_set()
+    parent.wait_window(dialog)
+    return choice["value"]
+
+
+def request_app_close(root, language, dpi_scale, prompt_open):
+    """标题栏关闭先询问；已最小化时任务栏关闭直接退出。"""
+    if prompt_open["on"]:
+        return
+    if window_is_minimized(root):
+        root.destroy()
+        return
+    prompt_open["on"] = True
+    try:
+        action = ask_minimize_or_quit(root, TEXT[language.get()], dpi_scale)
+    finally:
+        prompt_open["on"] = False
+    if action == CLOSE_ACTION_MINIMIZE:
+        root.iconify()
+    elif action == CLOSE_ACTION_QUIT:
+        root.destroy()
 
 
 def apply_window_icon(root):
@@ -2084,6 +2157,11 @@ def main():
     timer_store.start()
     threading.Thread(target=run, daemon=True).start()
     root.after_idle(poll)
+    close_prompt_open = {"on": False}
+    root.protocol(
+        "WM_DELETE_WINDOW",
+        lambda: request_app_close(root, language, dpi_scale, close_prompt_open),
+    )
     try:
         root.mainloop()
     finally:
