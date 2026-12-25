@@ -60,6 +60,11 @@ WHITE_LEVEL_REFRESH_S = 1.0
 DUPLICATE_FORMATS = (DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM)
 SDR_FORMATS = frozenset((DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB))
 SUPPORTED_FORMATS = frozenset(SDR_FORMATS | {DXGI_FORMAT_R16G16B16A16_FLOAT})
+HDR_CONVERT_AUTO = "auto"
+HDR_CONVERT_GPU = "gpu"
+HDR_CONVERT_CPU = "cpu"
+HDR_CONVERT_MODES = frozenset((HDR_CONVERT_AUTO, HDR_CONVERT_GPU, HDR_CONVERT_CPU))
+HDR_WHITE_UNAVAILABLE = "HDR SDR white level unavailable"
 IDENTITY_ROTATIONS = frozenset((DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_MODE_ROTATION_IDENTITY))
 
 IID_IDXGIFactory1 = "770aae78-f26f-4dba-a829-253c83d1b387"
@@ -257,9 +262,11 @@ class DxgiCapture:
     two CPU slots so a returned array remains valid until the grab after next.
     """
 
-    def __init__(self):
+    def __init__(self, hdr_convert=HDR_CONVERT_AUTO):
         self.last_error = None
         self.failed = False
+        self.hdr_convert = hdr_convert if hdr_convert in HDR_CONVERT_MODES else HDR_CONVERT_AUTO
+        self.convert_fallback = None
         self._opened = False
         self._com_ready = False
         self._factory = None
@@ -502,6 +509,7 @@ class DxgiCapture:
                 _release(duplication)
                 self._release_device()
                 return False
+            self._sync_convert_fallback()
             self._duplication = duplication
             self._adapter_index = adapter_index
             self._output_index = output_index
@@ -549,13 +557,53 @@ class DxgiCapture:
             return False
         self._device = device.value
         self._context = context.value
-        self._gpu = GpuHdrConverter()
-        if not self._gpu.open(self._device, self._context):
-            logging.info(
-                "[D4Tools][Capture] HDR GPU 转换不可用，改用 CPU lastError=%s",
-                self._gpu.last_error,
-            )
+        if self.hdr_convert != HDR_CONVERT_CPU:
+            self._open_gpu()
         return True
+
+    def set_hdr_convert(self, mode):
+        """Switch HDR conversion preference on the capture thread."""
+        mode = mode if mode in HDR_CONVERT_MODES else HDR_CONVERT_AUTO
+        if mode == self.hdr_convert:
+            return
+        previous = self.hdr_convert
+        self.hdr_convert = mode
+        self.convert_fallback = None
+        logging.info("[D4Tools][Capture] HDR 转换方案更新 mode=%s->%s", previous, mode)
+        if mode != HDR_CONVERT_CPU and self._device and (self._gpu is None or self._gpu.failed):
+            self._open_gpu()
+        self._sync_convert_fallback()
+
+    def _open_gpu(self):
+        self._gpu = GpuHdrConverter()
+        if self._gpu.open(self._device, self._context):
+            return True
+        logging.info(
+            "[D4Tools][Capture] HDR GPU 转换不可用，改用 CPU lastError=%s",
+            self._gpu.last_error,
+        )
+        return False
+
+    def _sync_convert_fallback(self):
+        if not self._hdr:
+            self.convert_fallback = None
+            return
+        gpu_ready = self._gpu is not None and not self._gpu.failed
+        if self.hdr_convert == HDR_CONVERT_GPU and not gpu_ready:
+            self._set_convert_fallback("gpu")
+        elif self.hdr_convert != HDR_CONVERT_CPU and gpu_ready and self.convert_fallback == "gpu":
+            self._set_convert_fallback(None)
+
+    def _set_convert_fallback(self, fallback):
+        if self.convert_fallback == fallback:
+            return
+        logging.info(
+            "[D4Tools][Capture] HDR 转换回退更新 fallback=%s->%s hdrConvert=%s",
+            self.convert_fallback,
+            fallback,
+            self.hdr_convert,
+        )
+        self.convert_fallback = fallback
 
     def _duplicate_desktop(self, output):
         duplication = self._duplicate_output1(output)
@@ -644,7 +692,7 @@ class DxgiCapture:
             self._output_name,
         )
         if self._hdr and self._sdr_white_nits is None:
-            self.last_error = "HDR SDR white level unavailable"
+            self.last_error = HDR_WHITE_UNAVAILABLE
             self._mark_failed(self.last_error)
             return False
         return True
@@ -746,7 +794,7 @@ class DxgiCapture:
                     hdr_unusable = bool(
                         self.last_error
                         and (
-                            self.last_error == "HDR SDR white level unavailable"
+                            self.last_error == HDR_WHITE_UNAVAILABLE
                             or str(self.last_error).startswith("HDR frame format ")
                         )
                     )
@@ -793,45 +841,93 @@ class DxgiCapture:
             src_y = top - self._output_box.top
             if src_x < 0 or src_y < 0 or src_x + width > desc.Width or src_y + height > desc.Height:
                 return None
-            gpu_frame = self._convert_hdr_gpu(texture, src_x, src_y, width, height, desc.Format)
-            if gpu_frame is not None:
-                return gpu_frame
-            if not self._ensure_staging(width, height, desc.Format):
-                return None
-            box = D3D11_BOX(src_x, src_y, 0, src_x + width, src_y + height, 1)
-            _com_call(
-                self._context,
-                D3D11_CONTEXT_COPY_SUBRESOURCE_REGION,
-                None,
-                (
-                    ct.c_void_p,
-                    wt.UINT,
-                    wt.UINT,
-                    wt.UINT,
-                    wt.UINT,
-                    ct.c_void_p,
-                    wt.UINT,
-                    ct.POINTER(D3D11_BOX),
-                ),
-                self._staging,
-                0,
-                0,
-                0,
-                0,
-                texture,
-                0,
-                ct.byref(box),
-            )
-            return self._map_crop(width, height, 0, 0, width, height, desc.Format)
+            return self._convert_crop(texture, src_x, src_y, width, height, desc.Format)
         finally:
             _release(texture)
 
-    def _convert_hdr_gpu(self, texture, src_x, src_y, width, height, fmt):
-        if fmt != DXGI_FORMAT_R16G16B16A16_FLOAT or self._gpu is None or self._gpu.failed:
+    def _convert_crop(self, texture, src_x, src_y, width, height, fmt):
+        prefer_gpu = fmt == DXGI_FORMAT_R16G16B16A16_FLOAT and (
+            self.hdr_convert != HDR_CONVERT_CPU or self.convert_fallback == "cpu"
+        )
+        if prefer_gpu:
+            gpu_frame = self._convert_hdr_gpu(texture, src_x, src_y, width, height, fmt)
+            if gpu_frame is not None:
+                if self.hdr_convert == HDR_CONVERT_GPU:
+                    self._set_convert_fallback(None)
+                return gpu_frame
+            if self._hdr:
+                self._note_gpu_unavailable()
+        cpu_frame = self._read_cpu_crop(texture, src_x, src_y, width, height, fmt)
+        if cpu_frame is not None:
+            if self.hdr_convert == HDR_CONVERT_CPU and self.convert_fallback != "cpu":
+                self._set_convert_fallback(None)
+            return cpu_frame
+        if (
+            fmt == DXGI_FORMAT_R16G16B16A16_FLOAT
+            and self.hdr_convert == HDR_CONVERT_CPU
+            and self.last_error != HDR_WHITE_UNAVAILABLE
+        ):
+            return self._fallback_cpu_to_gpu(texture, src_x, src_y, width, height, fmt)
+        return None
+
+    def _note_gpu_unavailable(self):
+        if self.hdr_convert == HDR_CONVERT_GPU:
+            self._set_convert_fallback("gpu")
+
+    def _fallback_cpu_to_gpu(self, texture, src_x, src_y, width, height, fmt):
+        logging.info(
+            "[D4Tools][Capture] HDR CPU 转换失败，改用 GPU lastError=%s",
+            self.last_error,
+        )
+        if self._device and (self._gpu is None or self._gpu.failed):
+            self._open_gpu()
+        gpu_frame = self._convert_hdr_gpu(
+            texture, src_x, src_y, width, height, fmt, allow_cpu_pref=True
+        )
+        if gpu_frame is not None:
+            self._set_convert_fallback("cpu")
+        return gpu_frame
+
+    def _read_cpu_crop(self, texture, src_x, src_y, width, height, fmt):
+        if not self._ensure_staging(width, height, fmt):
+            return None
+        box = D3D11_BOX(src_x, src_y, 0, src_x + width, src_y + height, 1)
+        _com_call(
+            self._context,
+            D3D11_CONTEXT_COPY_SUBRESOURCE_REGION,
+            None,
+            (
+                ct.c_void_p,
+                wt.UINT,
+                wt.UINT,
+                wt.UINT,
+                wt.UINT,
+                ct.c_void_p,
+                wt.UINT,
+                ct.POINTER(D3D11_BOX),
+            ),
+            self._staging,
+            0,
+            0,
+            0,
+            0,
+            texture,
+            0,
+            ct.byref(box),
+        )
+        return self._map_crop(width, height, 0, 0, width, height, fmt)
+
+    def _convert_hdr_gpu(self, texture, src_x, src_y, width, height, fmt, allow_cpu_pref=False):
+        cpu_locked = (
+            self.hdr_convert == HDR_CONVERT_CPU
+            and self.convert_fallback != "cpu"
+            and not allow_cpu_pref
+        )
+        if fmt != DXGI_FORMAT_R16G16B16A16_FLOAT or cpu_locked or self._gpu is None or self._gpu.failed:
             return None
         scale = scrgb_sdr_scale(self._hdr, self._sdr_white_nits)
         if scale is None:
-            self.last_error = "HDR SDR white level unavailable"
+            self.last_error = HDR_WHITE_UNAVAILABLE
             return None
         slot = self._next_slot(width, height)
         if self._gpu.convert(texture, src_x, src_y, width, height, scale, slot):
@@ -902,7 +998,7 @@ class DxgiCapture:
             if fmt == DXGI_FORMAT_R16G16B16A16_FLOAT:
                 scale = scrgb_sdr_scale(self._hdr, self._sdr_white_nits)
                 if scale is None:
-                    self.last_error = "HDR SDR white level unavailable"
+                    self.last_error = HDR_WHITE_UNAVAILABLE
                     return None
                 crop_mapped_fp16_to_bgra(
                     mapped.pData,

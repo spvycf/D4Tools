@@ -38,7 +38,12 @@ from hud_readout import HudSmoother, character_sidebar_tab, read_hud, right_side
 from minimap import MinimapTracker, minimap_bounds, terrain_patch
 from skill_highlight import SkillTracking, ability_viewport, ability_x, skill_tab_active, target_markers
 from paragon_highlight import ParagonTracking, paragon_tab_active
-from settings import load_settings, save_settings
+from settings import (
+    CAPTURE_SCHEME_AUTO,
+    CAPTURE_SCHEMES,
+    load_settings,
+    save_settings,
+)
 from tooltip_box import TooltipBoxTracker
 from tray_icon import TrayIcon
 from tracker import MapTracker
@@ -189,11 +194,39 @@ def capture_mode_text(strings, mode):
     return f"{strings['capture_mode']}{separator}{strings[key]}"
 
 
+def capture_scheme_label(strings, scheme):
+    """Return the localized name of a capture scheme."""
+    key = scheme if scheme in CAPTURE_SCHEMES else CAPTURE_SCHEME_AUTO
+    return strings[f"capture_scheme_{key}"]
+
+
+def capture_scheme_hint(strings, scheme):
+    """Return the short description of a capture scheme."""
+    key = scheme if scheme in CAPTURE_SCHEMES else CAPTURE_SCHEME_AUTO
+    return strings[f"capture_scheme_{key}_hint"]
+
+
+def capture_scheme_from_label(strings, label):
+    """Map a combobox label back to a capture scheme key."""
+    for scheme in CAPTURE_SCHEMES:
+        if strings[f"capture_scheme_{scheme}"] == label:
+            return scheme
+    return CAPTURE_SCHEME_AUTO
+
+
+def capture_fallback_text(strings, fallback_key):
+    """Return the fallback warning for a failed capture scheme."""
+    if not fallback_key:
+        return ""
+    return strings.get(f"capture_fallback_{fallback_key}", "")
+
+
 def publish_capture_mode(diagnostic_state, capture):
     """Share the last used capture mode with the UI thread."""
     if diagnostic_state is None:
         return
     diagnostic_state["capture_mode"] = capture.active_mode or capture.backend
+    diagnostic_state["capture_fallback"] = capture.fallback_key
 
 
 def apply_process_priority(lower):
@@ -235,6 +268,7 @@ def work(
     sidebar_build_enabled=None,
     diagnostic_state=None,
     overlay_visible=None,
+    capture_scheme=lambda: CAPTURE_SCHEME_AUTO,
 ):
     publish(None, None, [], "loading")
     map_updates = queue.SimpleQueue()
@@ -276,10 +310,13 @@ def work(
     gray_slots = [None, None]
     gray_active = 0
     with (closing(skill_tracking), closing(ParagonTracking()) as paragon_tracking,
-          ExitStack() as map_trackers, ScreenCapture() as capture):
+          ExitStack() as map_trackers, ScreenCapture(capture_scheme()) as capture):
         publish_capture_mode(diagnostic_state, capture)
         while not stopping.is_set():
             started = time.monotonic()
+            wanted_scheme = capture_scheme()
+            if wanted_scheme != capture.scheme:
+                capture.apply_scheme(wanted_scheme)
             publish_capture_mode(diagnostic_state, capture)
             try:
                 maps = map_updates.get_nowait()
@@ -1275,6 +1312,7 @@ def main():
     prefs["language"] = language.get()
     # Plain flag for the worker thread — do not call Tk StringVar from non-UI threads.
     english_ui = {"value": language.get() == "English"}
+    capture_scheme_state = {"value": prefs.get("capture_scheme", CAPTURE_SCHEME_AUTO)}
     # Two feature columns + icons + section chrome + scrollbar must fit on 1K–4K DPI.
     GRID_PADX = round(4 * dpi_scale)
     GRID_PADY = round(4 * dpi_scale)
@@ -1382,6 +1420,7 @@ def main():
         prefs["section_features_expanded"] = bool(features_expanded.get())
         prefs["section_layers_expanded"] = bool(layers_expanded.get())
         prefs["section_hotkeys_expanded"] = bool(hotkeys_expanded.get())
+        prefs["capture_scheme"] = capture_scheme_state["value"]
         save_settings(settings_path, prefs)
 
     features_expanded = tk.BooleanVar(value=bool(prefs.get("section_features_expanded", True)))
@@ -1682,6 +1721,16 @@ def main():
         row=len(hotkey_rows) + 1, column=0, columnspan=3,
         sticky="w", padx=GRID_PADX, pady=(GRID_PADY, 0),
     )
+    capture_scheme_row = ttk.Frame(main_panel)
+    capture_scheme_row.pack(anchor="w", fill="x", padx=section_padx, pady=(GRID_PADY, 0))
+    capture_scheme_label_widget = ttk.Label(capture_scheme_row)
+    capture_scheme_label_widget.pack(side="left")
+    capture_scheme_combo = ttk.Combobox(capture_scheme_row, state="readonly", width=16)
+    capture_scheme_combo.pack(side="left", padx=(GRID_PADX, 0))
+    capture_scheme_hint_label = ttk.Label(main_panel, wraplength=CONTROL_W - 2 * section_padx, justify="left")
+    capture_scheme_hint_label.pack(anchor="w", padx=section_padx, pady=(GRID_PADY, 0))
+    capture_fallback_label = ttk.Label(main_panel, wraplength=CONTROL_W - 2 * section_padx, justify="left")
+    capture_fallback_label.pack(anchor="w", padx=section_padx)
     capture_mode_label = ttk.Label(main_panel)
     capture_mode_label.pack(anchor="w", padx=section_padx, pady=(GRID_PADY, round(6 * dpi_scale)))
 
@@ -1860,6 +1909,20 @@ def main():
         menubar.add_cascade(label=strings["menu_file"], menu=file_menu)
         menubar.add_cascade(label=strings["menu_help"], menu=help_menu)
 
+    def choose_capture_scheme(_event=None):
+        strings = TEXT[language.get()]
+        scheme = capture_scheme_from_label(strings, capture_scheme_combo.get())
+        if scheme == capture_scheme_state["value"]:
+            capture_scheme_hint_label.configure(text=capture_scheme_hint(strings, scheme))
+            return
+        previous = capture_scheme_state["value"]
+        capture_scheme_state["value"] = scheme
+        logging.info("[D4Tools][Capture] 采集方案选择更新 scheme=%s->%s", previous, scheme)
+        persist_settings()
+        capture_scheme_hint_label.configure(text=capture_scheme_hint(strings, scheme))
+
+    capture_scheme_combo.bind("<<ComboboxSelected>>", choose_capture_scheme)
+
     def refresh_language():
         strings = TEXT[language.get()]
         root.title(strings["title"])
@@ -1877,6 +1940,13 @@ def main():
             hotkeys_status.configure(text=strings["hotkey_conflict"])
         else:
             hotkeys_status.configure(text="")
+        capture_scheme_label_widget.configure(text=strings["capture_scheme"])
+        capture_scheme_combo.configure(values=[capture_scheme_label(strings, scheme) for scheme in CAPTURE_SCHEMES])
+        capture_scheme_combo.set(capture_scheme_label(strings, capture_scheme_state["value"]))
+        capture_scheme_hint_label.configure(text=capture_scheme_hint(strings, capture_scheme_state["value"]))
+        capture_fallback_label.configure(
+            text=capture_fallback_text(strings, diagnostic_state.get("capture_fallback")),
+        )
         capture_mode_label.configure(text=capture_mode_text(strings, diagnostic_state.get("capture_mode")))
         for number, widget, text_builder in feature_entries:
             suffix = " " if widget is build_button else ""
@@ -2043,6 +2113,7 @@ def main():
                 sidebar_build_enabled=sidebar_build_enabled,
                 diagnostic_state=diagnostic_state,
                 overlay_visible=overlay_visible,
+                capture_scheme=lambda: capture_scheme_state["value"],
             )
         except Exception as exc:
             diagnostic_state["worker_error"] = True
@@ -2062,6 +2133,9 @@ def main():
         game, bounds, markers, key, *values = message
         build_info = active_build_aspects
         english = language.get() == "English"
+        capture_fallback_label.configure(
+            text=capture_fallback_text(TEXT[language.get()], diagnostic_state.get("capture_fallback")),
+        )
         capture_mode_label.configure(
             text=capture_mode_text(TEXT[language.get()], diagnostic_state.get("capture_mode")),
         )

@@ -5,6 +5,15 @@ import logging
 
 import numpy as np
 
+from settings import (
+    CAPTURE_SCHEME_AUTO,
+    CAPTURE_SCHEME_DXGI_CPU,
+    CAPTURE_SCHEME_DXGI_GPU,
+    CAPTURE_SCHEME_GDI,
+    CAPTURE_SCHEMES,
+    DXGI_CAPTURE_SCHEMES,
+)
+
 USER32 = ct.WinDLL("user32", use_last_error=True)
 GDI32 = ct.WinDLL("gdi32", use_last_error=True)
 KERNEL32 = ct.WinDLL("kernel32", use_last_error=True)
@@ -374,7 +383,7 @@ class ScreenCapture:
     after next, without allocating a fresh ``.copy()`` every frame.
     """
 
-    def __init__(self):
+    def __init__(self, scheme=CAPTURE_SCHEME_AUTO):
         self._src_dc = None
         self._mem_dc = None
         self._slots = [None, None]  # each: (hbmp, old_bmp, array)
@@ -384,27 +393,69 @@ class ScreenCapture:
         self.backend = None
         self.active_mode = None
         self.last_error = None
+        self.scheme = scheme if scheme in CAPTURE_SCHEMES else CAPTURE_SCHEME_AUTO
+        self.fallback_key = None
 
     def __enter__(self):
-        self._start_dxgi()
-        if self._dxgi is None:
-            self._open_gdi()
+        self._open_for_scheme()
         return self
+
+    def apply_scheme(self, scheme):
+        """Switch capture scheme on the capture thread."""
+        scheme = scheme if scheme in CAPTURE_SCHEMES else CAPTURE_SCHEME_AUTO
+        if scheme == self.scheme:
+            return
+        previous = self.scheme
+        self.scheme = scheme
+        self._set_fallback(None)
+        logging.info("[D4Tools][Capture] 采集方案更新 scheme=%s->%s", previous, scheme)
+        self._open_for_scheme()
 
     def __exit__(self, *_exc):
         self.close()
 
+    def _hdr_convert_for_scheme(self):
+        from dxgi_capture import HDR_CONVERT_AUTO, HDR_CONVERT_CPU, HDR_CONVERT_GPU
+        if self.scheme == CAPTURE_SCHEME_DXGI_GPU:
+            return HDR_CONVERT_GPU
+        if self.scheme == CAPTURE_SCHEME_DXGI_CPU:
+            return HDR_CONVERT_CPU
+        return HDR_CONVERT_AUTO
+
+    def _open_for_scheme(self):
+        if self.scheme == CAPTURE_SCHEME_GDI:
+            self._close_dxgi()
+            if self._open_gdi():
+                return
+            if self._start_dxgi():
+                self._set_fallback("gdi")
+            return
+        convert = self._hdr_convert_for_scheme()
+        if self._dxgi is not None and not self._dxgi.failed:
+            self._dxgi.set_hdr_convert(convert)
+            previous = self.backend
+            self.backend = "dxgi"
+            if previous != "dxgi":
+                logging.info("[D4Tools][Capture] 采集后端更新 backend=%s->dxgi", previous)
+            return
+        if self._start_dxgi():
+            return
+        self._open_gdi()
+        if self.scheme != CAPTURE_SCHEME_AUTO:
+            self._set_fallback("dxgi")
+
     def _start_dxgi(self):
         try:
             from dxgi_capture import DxgiCapture
-            capture = DxgiCapture()
+            capture = DxgiCapture(self._hdr_convert_for_scheme())
             if capture.open():
                 self._dxgi = capture
                 previous = self.backend
                 self.backend = "dxgi"
                 logging.info("[D4Tools][Capture] 采集后端更新 backend=%s->dxgi", previous)
-                return
+                return True
             capture.close()
+            self.last_error = capture.last_error
             logging.info(
                 "[D4Tools][Capture] DXGI 不可用，改用 GDI lastError=%s",
                 capture.last_error,
@@ -412,6 +463,23 @@ class ScreenCapture:
         except Exception:
             logging.exception("[D4Tools][Capture] DXGI 启动失败，改用 GDI")
         self._dxgi = None
+        return False
+
+    def _close_dxgi(self):
+        if self._dxgi is not None:
+            self._dxgi.close()
+            self._dxgi = None
+
+    def _set_fallback(self, key):
+        if self.fallback_key == key:
+            return
+        logging.info(
+            "[D4Tools][Capture] 采集方案回退更新 fallback=%s->%s scheme=%s",
+            self.fallback_key,
+            key,
+            self.scheme,
+        )
+        self.fallback_key = key
 
     def _ensure_gdi(self):
         if self._src_dc and self._mem_dc:
@@ -437,11 +505,12 @@ class ScreenCapture:
             self.active_mode = mode
 
     def _fallback_gdi(self, reason):
-        if self._dxgi is not None:
-            self._dxgi.close()
-            self._dxgi = None
+        self._close_dxgi()
         logging.info("[D4Tools][Capture] 采集后端回退 reason=%s backend=dxgi->gdi", reason)
-        return self._open_gdi()
+        opened = self._open_gdi()
+        if opened and self.scheme in DXGI_CAPTURE_SCHEMES and self.scheme != CAPTURE_SCHEME_AUTO:
+            self._set_fallback("dxgi")
+        return opened
 
     def _release_slot(self, index):
         slot = self._slots[index]
@@ -500,13 +569,45 @@ class ScreenCapture:
         if width <= 0 or height <= 0:
             return None
         if self._dxgi is not None:
-            frame = self._dxgi.grab(left, top, width, height)
+            frame = self._grab_dxgi(left, top, width, height)
             if frame is not None:
-                self._set_active_mode("dxgi")
                 return frame
-            self.last_error = self._dxgi.last_error
-            if self._dxgi.failed and not self._fallback_gdi(self._dxgi.last_error):
+            if self._dxgi is not None:
                 return None
+        gdi_ready = bool(self._src_dc and self._mem_dc)
+        frame = self._grab_gdi(left, top, width, height)
+        if frame is not None:
+            return frame
+        if (
+            self.scheme == CAPTURE_SCHEME_GDI
+            and self._dxgi is None
+            and not gdi_ready
+            and self._start_dxgi()
+        ):
+            self._set_fallback("gdi")
+            return self._grab_dxgi(left, top, width, height)
+        return None
+
+    def _grab_dxgi(self, left, top, width, height):
+        frame = self._dxgi.grab(left, top, width, height)
+        if frame is not None:
+            self._set_active_mode("dxgi")
+            self._sync_convert_fallback()
+            return frame
+        self.last_error = self._dxgi.last_error
+        if self._dxgi.failed and not self._fallback_gdi(self._dxgi.last_error):
+            return None
+        return None
+
+    def _sync_convert_fallback(self):
+        if self.scheme == CAPTURE_SCHEME_DXGI_GPU and self._dxgi.convert_fallback == "gpu":
+            self._set_fallback("gpu")
+        elif self.scheme == CAPTURE_SCHEME_DXGI_CPU and self._dxgi.convert_fallback == "cpu":
+            self._set_fallback("cpu")
+        elif self.fallback_key in ("gpu", "cpu") and self._dxgi.convert_fallback is None:
+            self._set_fallback(None)
+
+    def _grab_gdi(self, left, top, width, height):
         if not self._ensure_gdi():
             return None
         if not self._ensure_dib(width, height):
@@ -533,9 +634,7 @@ class ScreenCapture:
         return array
 
     def close(self):
-        if self._dxgi is not None:
-            self._dxgi.close()
-            self._dxgi = None
+        self._close_dxgi()
         self._release_dib()
         if self._mem_dc:
             _delete_dc(self._mem_dc)

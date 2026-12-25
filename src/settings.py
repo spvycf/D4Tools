@@ -4,7 +4,27 @@ import logging
 import tempfile
 from pathlib import Path
 
+CAPTURE_SCHEME_AUTO = "auto"
+CAPTURE_SCHEME_GDI = "gdi"
+CAPTURE_SCHEME_DXGI = "dxgi"
+CAPTURE_SCHEME_DXGI_GPU = "dxgi_gpu"
+CAPTURE_SCHEME_DXGI_CPU = "dxgi_cpu"
+CAPTURE_SCHEMES = (
+    CAPTURE_SCHEME_AUTO,
+    CAPTURE_SCHEME_GDI,
+    CAPTURE_SCHEME_DXGI,
+    CAPTURE_SCHEME_DXGI_GPU,
+    CAPTURE_SCHEME_DXGI_CPU,
+)
+DXGI_CAPTURE_SCHEMES = frozenset((
+    CAPTURE_SCHEME_AUTO,
+    CAPTURE_SCHEME_DXGI,
+    CAPTURE_SCHEME_DXGI_GPU,
+    CAPTURE_SCHEME_DXGI_CPU,
+))
+
 DEFAULTS = {
+    "capture_scheme": CAPTURE_SCHEME_AUTO,
     "worms_enabled": True,
     "chest_mystery_enabled": True,
     "chest_steel_enabled": True,
@@ -48,6 +68,8 @@ def load_settings(path):
                 settings[key] = data[key]
         if isinstance(data.get("language"), str):
             settings["language"] = data["language"]
+        scheme = data.get("capture_scheme")
+        settings["capture_scheme"] = scheme if scheme in CAPTURE_SCHEMES else CAPTURE_SCHEME_AUTO
         for key in ("hotkey_toggle_overlay", "hotkey_toggle_map"):
             value = data.get(key)
             if isinstance(value, str) and value.strip():
