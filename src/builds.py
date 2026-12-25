@@ -282,18 +282,28 @@ def build_gear_targets(profile, items):
     )
 
 
+def _clean_sidebar_affix_row(row):
+    """侧栏展示前再收一次短名，兼容旧导入里残留的乘号。"""
+    if isinstance(row, dict):
+        name = short_affix_name(row.get("name"))
+        if not name:
+            return None
+        return affix_row(name, tempered=row.get("tempered"), masterwork=row.get("masterwork"))
+    name = short_affix_name(row)
+    return affix_row(name) if name else None
+
+
 def _sidebar_affix_rows(item, english=False):
     """优先使用导入时保留的回火/精造标记，旧数据回退为纯名称。"""
     rows = item.get("affix_rows_en" if english else "affix_rows_zh")
-    if rows:
-        return ordered_affix_rows(rows)
-    names = item.get("affixes_en" if english else "affixes_zh") or ()
-    fallback = []
-    for name in names:
-        short = short_affix_name(name)
-        if short:
-            fallback.append(affix_row(short))
-    return ordered_affix_rows(fallback)
+    if not rows:
+        rows = item.get("affixes_en" if english else "affixes_zh") or ()
+    cleaned = []
+    for row in rows:
+        item_row = _clean_sidebar_affix_row(row)
+        if item_row:
+            cleaned.append(item_row)
+    return ordered_affix_rows(cleaned)
 
 
 def _sidebar_gear_entry(item, english=False):

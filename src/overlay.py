@@ -60,6 +60,11 @@ BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 WORLD_DETAIL_MIN_ZOOM = 0.38
 HELLTIDE_MARKER_KINDS = {"worm", "chest_mystery", "chest_steel", "helltide_event", "ritual"}
 SIDEBAR_PILL_TEXT_WIDTH_FRAC = 0.12
+SIDEBAR_POWER_SIZE_RATIO = 0.82
+SIDEBAR_POWER_MIN_SIZE = 7
+SIDEBAR_GEM_SIZE_RATIO = 0.86
+SIDEBAR_GEM_MIN_SIZE = 7
+SIDEBAR_EMPTY_GEM_LABELS = frozenset({"无镶嵌", "No gem"})
 SIDEBAR_AFFIX_SIZE_RATIO = 0.72
 SIDEBAR_AFFIX_MIN_SIZE = 6
 SIDEBAR_AFFIX_LINE_RATIO = 1.12
@@ -805,9 +810,10 @@ class Overlay:
             "legendary": ("#ff8c2b", "#ff9e42"),
             "empty": ("#4a423b", "#6e655d"),
         }
-        sub_size = max(7, round(size * .86))
-        min_f1 = max(7, round(size * .72))
-        min_f2 = max(6, round(sub_size * .75))
+        power_size = max(SIDEBAR_POWER_MIN_SIZE, round(size * SIDEBAR_POWER_SIZE_RATIO))
+        sub_size = max(SIDEBAR_GEM_MIN_SIZE, round(size * SIDEBAR_GEM_SIZE_RATIO))
+        min_f1 = max(SIDEBAR_AFFIX_MIN_SIZE, round(power_size * SIDEBAR_AFFIX_SIZE_RATIO))
+        min_f2 = max(SIDEBAR_AFFIX_MIN_SIZE, round(sub_size * .75))
         pad_x = max(5, round(size * .45))
         pad_y = max(3, round(size * .30))
         bar_w = max(2, round(size * .22))
@@ -815,15 +821,20 @@ class Overlay:
         max_text_w = max(48, round(height * SIDEBAR_PILL_TEXT_WIDTH_FRAC))
         prefix = f"{slot_lbl} · "
         gem_txt = gem_line[len(prefix):] if gem_line.startswith(prefix) else gem_line
-        f1 = self._fit_overlay_text(line1, size, max_text_w, min_f1)
-        f2 = self._fit_overlay_text(gem_txt, sub_size, max_text_w, min_f2)
+        show_gem = bool(gem_txt) and gem_txt not in SIDEBAR_EMPTY_GEM_LABELS and gem_txt != slot_lbl
+        f1 = self._fit_overlay_text(line1, power_size, max_text_w, min_f1)
         w1, h1 = self.surface.measure_text(line1, f1)
-        w2, h2 = self.surface.measure_text(gem_txt, f2)
+        f2 = w2 = h2 = line_h2 = 0
+        if show_gem:
+            f2 = self._fit_overlay_text(gem_txt, sub_size, max_text_w, min_f2)
+            w2, h2 = self.surface.measure_text(gem_txt, f2)
+            line_h2 = max(round(f2 * 1.18), h2)
         affix_lines, affix_w, affix_h = self._sidebar_affix_metrics(affix_rows, size, max_text_w)
         line_h1 = max(round(f1 * 1.20), h1)
-        line_h2 = max(round(f2 * 1.18), h2)
         pill_w = pad_x * 2 + bar_w + bar_gap + max(w1, w2, affix_w)
-        pill_h = pad_y * 2 + line_h1 + line_h2 + 2
+        pill_h = pad_y * 2 + line_h1
+        if show_gem:
+            pill_h += line_h2 + 2
         if affix_lines:
             pill_h += SIDEBAR_AFFIX_GAP + affix_h
         px0 = (anchor_x - pill_w) if align_right else anchor_x
@@ -837,18 +848,16 @@ class Overlay:
         bx0 = (px1 - pad_x - bar_w) if align_right else (px0 + pad_x * .6)
         self.surface.draw_rect(bx0, py0 + pad_y, bx0 + bar_w, py1 - pad_y, fill=bar_col)
         tx = (px0 + pad_x) if align_right else (bx0 + bar_w + bar_gap)
-        if gem_txt in {"无镶嵌", "No gem", slot_lbl}:
-            gem_col = "#8e847b"
-        elif " + " in gem_txt:
-            gem_col = "#9be3ff"
-        else:
-            gem_col = "#d6e8c8"
         ty1 = py0 + pad_y
-        ty2 = ty1 + line_h1 + 1
         self._draw_shadow_text(tx, ty1, line1, text_col, f1)
-        self._draw_shadow_text(tx, ty2, gem_txt, gem_col, f2)
+        next_y = ty1 + line_h1
+        if show_gem:
+            gem_col = "#9be3ff" if " + " in gem_txt else "#d6e8c8"
+            ty2 = next_y + 1
+            self._draw_shadow_text(tx, ty2, gem_txt, gem_col, f2)
+            next_y = ty2 + line_h2
         if affix_lines:
-            self._draw_slot_affixes(tx, ty2 + line_h2 + SIDEBAR_AFFIX_GAP, affix_lines)
+            self._draw_slot_affixes(tx, next_y + SIDEBAR_AFFIX_GAP, affix_lines)
 
     def _draw_sidebar_equip(self, width, height, size, panel_data, tooltip_box):
         left_rows = panel_data.get("left") or ()

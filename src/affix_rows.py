@@ -5,22 +5,27 @@ import re
 AFFIX_TEMPER_PREFIX = "Tempered_"
 # 去掉数值区间后残留的乘区标记。
 AFFIX_MULT_MARK = "[x]"
+# 倍增词缀开头的乘号，例如 x[13 - 25]% 或 x40%。
+AFFIX_MULT_PREFIX_PATTERN = r"^[x×]\s*"
 # 词缀描述里的区间，例如 [100 - 121]。
 AFFIX_RANGE_PATTERN = r"[+\-]?\s*\[[^\]]*\]\s*%?"
 # 开头没有方括号的数值，例如 +100、+35.0%。
 AFFIX_LEADING_NUMBER_PATTERN = r"^[+\-]?\s*\d[\d,]*(?:\.\d+)?\s*%?\s*"
 # 属性、抗性、伤害前的量词「点」；「点数」要保留。
 AFFIX_POINT_UNIT_PATTERN = r"点(?!数)"
+# 连续空白收成单个空格。
+AFFIX_SPACE_PATTERN = r"\s{2,}"
 
 
 def short_affix_name(text):
-    """去掉数值、区间和属性前的「点」，只保留词缀短名。"""
+    """去掉数值、区间、乘号和属性前的「点」，只保留词缀短名。"""
     cleaned = re.sub(AFFIX_RANGE_PATTERN, "", str(text or ""))
     cleaned = cleaned.replace(AFFIX_MULT_MARK, "")
+    cleaned = re.sub(AFFIX_MULT_PREFIX_PATTERN, "", cleaned)
     cleaned = re.sub(AFFIX_LEADING_NUMBER_PATTERN, "", cleaned)
-    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    cleaned = re.sub(AFFIX_SPACE_PATTERN, " ", cleaned).strip()
     cleaned = re.sub(AFFIX_POINT_UNIT_PATTERN, "", cleaned)
-    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    cleaned = re.sub(AFFIX_SPACE_PATTERN, " ", cleaned).strip()
     return cleaned
 
 

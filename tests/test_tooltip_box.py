@@ -71,6 +71,9 @@ class TooltipBoxAndBuildTargetTests(unittest.TestCase):
         self.assertEqual(d2core._clean_affix_desc("+[100 - 121] 点敏捷"), "敏捷")
         self.assertEqual(d2core._clean_affix_desc("+100 点全属性"), "全属性")
         self.assertEqual(d2core._clean_affix_desc("点火焰抗性"), "火焰抗性")
+        self.assertEqual(d2core._clean_affix_desc("x[13 - 25]% 暴击伤害增倍"), "暴击伤害增倍")
+        self.assertEqual(d2core._clean_affix_desc("x40% 全伤害增倍"), "全伤害增倍")
+        self.assertEqual(d2core._clean_affix_desc("x Critical Strike Damage Multiplier"), "Critical Strike Damage Multiplier")
 
         profile = {"items": {"0": "0:0", "1": "0:1"}}
         items = {
