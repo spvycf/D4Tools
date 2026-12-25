@@ -7,6 +7,7 @@ import time
 
 import numpy as np
 
+from dxgi_gpu import GpuHdrConverter
 from dxgi_hdr import (
     crop_mapped_fp16_to_bgra,
     is_hdr_color_space,
@@ -269,6 +270,7 @@ class DxgiCapture:
         self._duplication = None
         self._staging = None
         self._staging_size = (0, 0, 0)
+        self._gpu = None
         self._output_box = None
         self._adapter_index = None
         self._output_index = None
@@ -547,6 +549,12 @@ class DxgiCapture:
             return False
         self._device = device.value
         self._context = context.value
+        self._gpu = GpuHdrConverter()
+        if not self._gpu.open(self._device, self._context):
+            logging.info(
+                "[D4Tools][Capture] HDR GPU 转换不可用，改用 CPU lastError=%s",
+                self._gpu.last_error,
+            )
         return True
 
     def _duplicate_desktop(self, output):
@@ -785,6 +793,9 @@ class DxgiCapture:
             src_y = top - self._output_box.top
             if src_x < 0 or src_y < 0 or src_x + width > desc.Width or src_y + height > desc.Height:
                 return None
+            gpu_frame = self._convert_hdr_gpu(texture, src_x, src_y, width, height, desc.Format)
+            if gpu_frame is not None:
+                return gpu_frame
             if not self._ensure_staging(width, height, desc.Format):
                 return None
             box = D3D11_BOX(src_x, src_y, 0, src_x + width, src_y + height, 1)
@@ -814,6 +825,22 @@ class DxgiCapture:
             return self._map_crop(width, height, 0, 0, width, height, desc.Format)
         finally:
             _release(texture)
+
+    def _convert_hdr_gpu(self, texture, src_x, src_y, width, height, fmt):
+        if fmt != DXGI_FORMAT_R16G16B16A16_FLOAT or self._gpu is None or self._gpu.failed:
+            return None
+        scale = scrgb_sdr_scale(self._hdr, self._sdr_white_nits)
+        if scale is None:
+            self.last_error = "HDR SDR white level unavailable"
+            return None
+        slot = self._next_slot(width, height)
+        if self._gpu.convert(texture, src_x, src_y, width, height, scale, slot):
+            return slot
+        logging.info(
+            "[D4Tools][Capture] HDR GPU 转换失败，本帧改用 CPU lastError=%s",
+            self._gpu.last_error,
+        )
+        return None
 
     def _ensure_staging(self, width, height, fmt):
         if self._staging and self._staging_size == (width, height, fmt):
@@ -934,6 +961,9 @@ class DxgiCapture:
         self._white_checked_at = 0.0
 
     def _release_device(self):
+        if self._gpu is not None:
+            self._gpu.close()
+            self._gpu = None
         if self._staging:
             _release(self._staging)
             self._staging = None
