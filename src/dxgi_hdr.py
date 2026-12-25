@@ -18,6 +18,9 @@ SRGB_MAX_VALUE = 255.0
 BGRA_ALPHA = 255
 FP16_CHANNELS = 4
 FP16_BYTES_PER_PIXEL = 8
+FP16_LUT_SIZE = 65536
+FP16_LUT_SCALE_DIGITS = 6
+_FP16_LUTS = {}
 QDC_ONLY_ACTIVE_PATHS = 0x00000002
 DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME = 1
 DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL = 11
@@ -137,14 +140,30 @@ def linear_to_srgb(linear):
     return encoded
 
 
+def fp16_srgb_lut(scale):
+    """Return a 8-bit sRGB LUT indexed by FP16 bit patterns."""
+    key = round(float(scale), FP16_LUT_SCALE_DIGITS)
+    cached = _FP16_LUTS.get(key)
+    if cached is not None:
+        return cached
+    bits = np.arange(FP16_LUT_SIZE, dtype=np.uint16)
+    values = bits.view(np.float16).astype(np.float32)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        scaled = np.clip(values / float(scale), 0.0, 1.0)
+    scaled = np.nan_to_num(scaled, nan=0.0, posinf=1.0, neginf=0.0)
+    lut = np.rint(linear_to_srgb(scaled) * SRGB_MAX_VALUE).astype(np.uint8)
+    _FP16_LUTS[key] = lut
+    return lut
+
+
 def fp16_scrgb_to_bgra8(rgba, scale, dest):
     """Convert an FP16 scRGB RGBA crop into BGRA uint8."""
-    linear = rgba.astype(np.float32)
-    encoded = linear_to_srgb(linear[:, :, :3] / float(scale))
-    bgra = np.rint(encoded * SRGB_MAX_VALUE).astype(np.uint8)
-    dest[:, :, 0] = bgra[:, :, 2]
-    dest[:, :, 1] = bgra[:, :, 1]
-    dest[:, :, 2] = bgra[:, :, 0]
+    lut = fp16_srgb_lut(scale)
+    packed = rgba if rgba.flags["C_CONTIGUOUS"] else np.ascontiguousarray(rgba)
+    bits = packed.view(np.uint16)
+    dest[:, :, 0] = lut[bits[:, :, 2]]
+    dest[:, :, 1] = lut[bits[:, :, 1]]
+    dest[:, :, 2] = lut[bits[:, :, 0]]
     dest[:, :, 3] = BGRA_ALPHA
     return dest
 

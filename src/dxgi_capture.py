@@ -28,6 +28,7 @@ DXGI_DUPLICATION_RELEASE_FRAME = 14
 D3D11_DEVICE_CREATE_TEXTURE2D = 5
 D3D11_CONTEXT_MAP = 14
 D3D11_CONTEXT_UNMAP = 15
+D3D11_CONTEXT_COPY_SUBRESOURCE_REGION = 46
 D3D11_CONTEXT_COPY_RESOURCE = 47
 D3D11_TEXTURE2D_GET_DESC = 10
 D3D_DRIVER_TYPE_UNKNOWN = 0
@@ -98,6 +99,19 @@ class D3D11_TEXTURE2D_DESC(ct.Structure):
         ("BindFlags", wt.UINT),
         ("CPUAccessFlags", wt.UINT),
         ("MiscFlags", wt.UINT),
+    ]
+
+
+class D3D11_BOX(ct.Structure):
+    """D3D11 纹理复制区域。"""
+
+    _fields_ = [
+        ("left", wt.UINT),
+        ("top", wt.UINT),
+        ("front", wt.UINT),
+        ("right", wt.UINT),
+        ("bottom", wt.UINT),
+        ("back", wt.UINT),
     ]
 
 
@@ -767,17 +781,37 @@ class DxgiCapture:
             if self._hdr and desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT:
                 self.last_error = f"HDR frame format {desc.Format} is clipped"
                 return None
-            if not self._ensure_staging(desc.Width, desc.Height, desc.Format):
+            src_x = left - self._output_box.left
+            src_y = top - self._output_box.top
+            if src_x < 0 or src_y < 0 or src_x + width > desc.Width or src_y + height > desc.Height:
                 return None
+            if not self._ensure_staging(width, height, desc.Format):
+                return None
+            box = D3D11_BOX(src_x, src_y, 0, src_x + width, src_y + height, 1)
             _com_call(
                 self._context,
-                D3D11_CONTEXT_COPY_RESOURCE,
+                D3D11_CONTEXT_COPY_SUBRESOURCE_REGION,
                 None,
-                (ct.c_void_p, ct.c_void_p),
+                (
+                    ct.c_void_p,
+                    wt.UINT,
+                    wt.UINT,
+                    wt.UINT,
+                    wt.UINT,
+                    ct.c_void_p,
+                    wt.UINT,
+                    ct.POINTER(D3D11_BOX),
+                ),
                 self._staging,
+                0,
+                0,
+                0,
+                0,
                 texture,
+                0,
+                ct.byref(box),
             )
-            return self._map_crop(desc.Width, desc.Height, left, top, width, height, desc.Format)
+            return self._map_crop(width, height, 0, 0, width, height, desc.Format)
         finally:
             _release(texture)
 
@@ -833,10 +867,10 @@ class DxgiCapture:
             self.last_error = _hr_code(hr)
             return None
         try:
-            src_x = left - self._output_box.left
-            src_y = top - self._output_box.top
-            if src_x < 0 or src_y < 0 or src_x + width > desk_width or src_y + height > desk_height:
-                return None
+            src_x = left
+            src_y = top
+            desk_width = width
+            desk_height = height
             slot = self._next_slot(width, height)
             if fmt == DXGI_FORMAT_R16G16B16A16_FLOAT:
                 scale = scrgb_sdr_scale(self._hdr, self._sdr_white_nits)
