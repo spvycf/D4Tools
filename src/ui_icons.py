@@ -110,6 +110,13 @@ def _draw_sidebar_build(img, s, k):
     cv2.circle(img, (c, 10 * k), max(1, round(1.1 * k)), _hex_bgra("#ff9438"), -1)
 
 
+def _draw_sidebar_affix(img, _s, k):
+    cv2.rectangle(img, (2 * k, 2 * k), (14 * k, 14 * k), _hex_bgra("#1d1a18"), -1)
+    cv2.rectangle(img, (3 * k, 3 * k), (13 * k, 5 * k), _hex_bgra("#ff8c2b"), -1)
+    cv2.line(img, (4 * k, 8 * k), (12 * k, 8 * k), _hex_bgra("#d8cfc4"), max(1, round(1.1 * k)), cv2.LINE_AA)
+    cv2.line(img, (4 * k, 11 * k), (10 * k, 11 * k), _hex_bgra("#ffd266"), max(1, round(1.1 * k)), cv2.LINE_AA)
+
+
 ICON_SPECS = {
     "worm": lambda i, s, k: _draw_ring(i, s, k, "#220b26", "#ef76ff", "#fff4ff"),
     "chest_mystery": lambda i, s, k: _draw_diamond(i, s, k, "#332005", "#ffd24d", "#fff7cc"),
@@ -127,6 +134,7 @@ ICON_SPECS = {
     "runes": _draw_runes,
     "bag_grid": _draw_bag_grid,
     "sidebar_build": _draw_sidebar_build,
+    "sidebar_affix": _draw_sidebar_affix,
 }
 
 

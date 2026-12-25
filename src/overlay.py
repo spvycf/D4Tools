@@ -874,6 +874,12 @@ class Overlay:
         for y_frac, row in zip(SIDEBAR_EXTRA_SLOT_Y, right_rows[4:]):
             self._draw_slot_pill(extra_right_x, round(height * y_frac), row, size, height, tooltip_box, align_right=True)
 
+    def _sidebar_rows_for_draw(self, rows, show_affixes):
+        """关闭词缀选项时只保留威能和宝石。"""
+        if show_affixes:
+            return rows
+        return tuple(row[:4] if len(row) > 4 else row for row in rows)
+
     def _wrap_sidebar_charm(self, text, is_center=False):
         text = str(text or "").strip()
         if not text:
@@ -934,10 +940,15 @@ class Overlay:
                 ly = py0 + pad_y + ln_idx * line_h
                 self._draw_shadow_text(cx, ly, ln, col, fs, anchor="n")
 
-    def _draw_sidebar_build(self, width, height, size, tab_kind, panel_data, tooltip_box=None):
+    def _draw_sidebar_build(self, width, height, size, tab_kind, panel_data, tooltip_box=None, show_affixes=True):
         if not isinstance(panel_data, dict):
             return
         if tab_kind == "equip":
+            if not show_affixes:
+                panel_data = {
+                    "left": self._sidebar_rows_for_draw(panel_data.get("left") or (), False),
+                    "right": self._sidebar_rows_for_draw(panel_data.get("right") or (), False),
+                }
             self._draw_sidebar_equip(width, height, size, panel_data, tooltip_box)
             return
         if tab_kind == "talisman":
@@ -989,8 +1000,11 @@ class Overlay:
                             self._draw_paragon_plan(x, y, radius, lines)
                         continue
                     if rank[0][0] == "sidebar_build":
-                        _, tab_kind, panel_data, tooltip_box = rank[0]
-                        self._draw_sidebar_build(x, y, radius, tab_kind, panel_data, tooltip_box)
+                        _, tab_kind, panel_data, tooltip_box = rank[0][:4]
+                        show_affixes = rank[0][4] if len(rank[0]) > 4 else True
+                        self._draw_sidebar_build(
+                            x, y, radius, tab_kind, panel_data, tooltip_box, show_affixes=show_affixes,
+                        )
                         continue
                     if rank[0][0] == "icon_label":
                         _, color, text = rank[0]
@@ -1254,6 +1268,7 @@ def main():
         prefs["timer_legion"] = bool(timer_legion.get())
         prefs["bag_grid_enabled"] = bool(bag_grid_checked.get())
         prefs["sidebar_build_enabled"] = bool(sidebar_build_checked.get())
+        prefs["sidebar_affix_enabled"] = bool(sidebar_affix_checked.get())
         prefs["hotkeys_enabled"] = bool(hotkeys_checked.get())
         prefs["hotkey_toggle_overlay"] = hotkey_specs["toggle_overlay"]
         prefs["hotkey_toggle_map"] = hotkey_specs["toggle_map"]
@@ -1455,6 +1470,15 @@ def main():
         features, sidebar_build_checked, toggle_sidebar_build, "sidebar_build"
     )
 
+    sidebar_affix_checked = tk.BooleanVar(value=bool(prefs.get("sidebar_affix_enabled", True)))
+
+    def toggle_sidebar_affix():
+        persist_settings()
+
+    sidebar_affix_cell, sidebar_affix_check = make_icon_checkbutton(
+        features, sidebar_affix_checked, toggle_sidebar_affix, "sidebar_affix"
+    )
+
     build_panel = create_build_panel(
         content, language, select_build, CACHE / "build-history.json",
         on_build_aspects=select_build_aspects,
@@ -1504,6 +1528,7 @@ def main():
     register_feature(timer_legion_cell, timer_legion_check, lambda strings: strings["timer_legion"])
     register_feature(bag_grid_cell, bag_grid_check, lambda strings: strings["bag_grid"])
     register_feature(sidebar_build_cell, sidebar_build_check, lambda strings: strings["sidebar_build"])
+    register_feature(sidebar_affix_cell, sidebar_affix_check, lambda strings: strings["sidebar_affix"])
 
     layers_title, layers_frame, sync_layers = make_collapsible_section(
         main_panel, layers_expanded, on_change=after_section_toggle,
@@ -1967,11 +1992,14 @@ def main():
                             )
                             if entries:
                                 filtered.append((mark[0], mark[1], mark[2], ("timers", mark[3][1], entries)))
-                    elif tag in {
-                        "icon_label", "icon_watch",
-                        "sidebar_build",
-                    }:
+                    elif tag in {"icon_label", "icon_watch"}:
                         filtered.append(mark)
+                    elif tag == "sidebar_build":
+                        tab_kind, panel_data, tooltip_box = mark[3][1:4]
+                        filtered.append((
+                            mark[0], mark[1], mark[2],
+                            ("sidebar_build", tab_kind, panel_data, tooltip_box, bool(sidebar_affix_checked.get())),
+                        ))
                     elif hud_enabled.is_set():
                         filtered.append(mark)
                 elif map_labels_enabled.is_set() and worms_checked.get():

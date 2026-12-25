@@ -537,9 +537,13 @@ class WinOverlayTests(unittest.TestCase):
 
     def test_sidebar_build_panel_data_and_overlay_render(self):
         self.assertIn("sidebar_build", ui_icons.ICON_SPECS)
+        self.assertIn("sidebar_affix", ui_icons.ICON_SPECS)
         self.assertIn("sidebar_build", translations.TEXT["简体中文"])
         self.assertIn("sidebar_build", translations.TEXT["English"])
+        self.assertEqual(translations.TEXT["简体中文"]["sidebar_affix"], "BD装备词缀")
+        self.assertIn("sidebar_affix", translations.TEXT["English"])
         self.assertTrue(settings.DEFAULTS["sidebar_build_enabled"])
+        self.assertTrue(settings.DEFAULTS["sidebar_affix_enabled"])
 
         names = {
             "Item_Gem_Topaz_07": "巨型黄宝石",
@@ -600,6 +604,8 @@ class WinOverlayTests(unittest.TestCase):
         ov = overlay.Overlay()
         try:
             ov.render((0, 0, 1280, 720), [(1280, 720, 10, ("sidebar_build", "equip", panel, None))])
+            self.assertTrue(ov.visible)
+            ov.render((0, 0, 1280, 720), [(1280, 720, 10, ("sidebar_build", "equip", panel, None, False))])
             self.assertTrue(ov.visible)
             ov.render((0, 0, 1280, 720), [(1280, 720, 10, ("sidebar_build", "talisman", panel, None))])
             self.assertTrue(ov.visible)
