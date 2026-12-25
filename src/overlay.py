@@ -40,6 +40,7 @@ from skill_highlight import SkillTracking, ability_viewport, ability_x, skill_ta
 from paragon_highlight import ParagonTracking, paragon_tab_active
 from settings import load_settings, save_settings
 from tooltip_box import TooltipBoxTracker
+from tray_icon import TrayIcon
 from tracker import MapTracker
 from translations import COPYRIGHT, REPOSITORY, TEXT
 from res_scale import overlay_px, ui_dpi_scale
@@ -1070,15 +1071,22 @@ def asset_path(name):
 
 
 def window_is_minimized(root):
-    """窗口已缩到任务栏时，关闭请求直接退出。"""
+    """托盘创建失败并退回任务栏最小化时，关闭请求直接退出。"""
     try:
         return str(root.state()) == WINDOW_STATE_MINIMIZED
     except tk.TclError:
         return False
 
 
+def saved_close_action(value):
+    """只接受已记住的最小化或关闭。"""
+    if value in (CLOSE_ACTION_MINIMIZE, CLOSE_ACTION_QUIT):
+        return value
+    return ""
+
+
 def ask_minimize_or_quit(parent, strings, dpi_scale=1.0):
-    """关闭按钮提示：最小化到任务栏，或直接关闭。取消则返回空。"""
+    """关闭按钮提示：最小化到右下角托盘，或直接关闭。取消则返回空。"""
     choice = {"value": None}
     dialog = tk.Toplevel(parent)
     dialog.title(strings["close_title"])
@@ -1115,20 +1123,29 @@ def ask_minimize_or_quit(parent, strings, dpi_scale=1.0):
     return choice["value"]
 
 
-def request_app_close(root, language, dpi_scale, prompt_open):
-    """标题栏关闭先询问；已最小化时任务栏关闭直接退出。"""
+def request_app_close(root, language, dpi_scale, prompt_open, close_state, hide_to_tray):
+    """有上次选择就直接执行；否则先询问最小化到托盘或关闭。"""
     if prompt_open["on"]:
         return
     if window_is_minimized(root):
         root.destroy()
         return
-    prompt_open["on"] = True
-    try:
-        action = ask_minimize_or_quit(root, TEXT[language.get()], dpi_scale)
-    finally:
-        prompt_open["on"] = False
+    action = saved_close_action(close_state.get("action"))
+    if not action:
+        prompt_open["on"] = True
+        try:
+            action = ask_minimize_or_quit(root, TEXT[language.get()], dpi_scale)
+        finally:
+            prompt_open["on"] = False
+        action = saved_close_action(action)
+        if not action:
+            return
+        previous = close_state.get("action") or ""
+        close_state["action"] = action
+        close_state["save"](action)
+        logging.info("[UI] 关闭方式更新 closeAction=%s->%s", previous or "unset", action)
     if action == CLOSE_ACTION_MINIMIZE:
-        root.iconify()
+        hide_to_tray()
     elif action == CLOSE_ACTION_QUIT:
         root.destroy()
 
@@ -2158,13 +2175,44 @@ def main():
     threading.Thread(target=run, daemon=True).start()
     root.after_idle(poll)
     close_prompt_open = {"on": False}
+    close_state = {"action": saved_close_action(prefs.get("close_action", ""))}
+
+    def save_close_action(action):
+        prefs["close_action"] = action
+        save_settings(settings_path, prefs)
+
+    close_state["save"] = save_close_action
+
+    def show_from_tray():
+        tray.hide()
+        root.deiconify()
+        root.lift()
+        root.focus_force()
+
+    def hide_to_tray():
+        if tray.show():
+            root.withdraw()
+            return
+        logging.warning("[UI] 托盘不可用，改为最小化到任务栏")
+        root.iconify()
+
+    tray_strings = TEXT[language.get()]
+    tray = TrayIcon(
+        asset_path("logo.ico"),
+        "D4Tools",
+        tray_strings["tray_show"],
+        tray_strings["tray_quit"],
+        lambda: root.after(0, show_from_tray),
+        lambda: root.after(0, root.destroy),
+    )
     root.protocol(
         "WM_DELETE_WINDOW",
-        lambda: request_app_close(root, language, dpi_scale, close_prompt_open),
+        lambda: request_app_close(root, language, dpi_scale, close_prompt_open, close_state, hide_to_tray),
     )
     try:
         root.mainloop()
     finally:
+        tray.close()
         stopping.set()
         hotkey_service.stop()
         timer_store.close()

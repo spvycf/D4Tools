@@ -22,6 +22,7 @@ DEFAULTS = {
     "bag_grid_enabled": True,
     "sidebar_build_enabled": True,
     "sidebar_affix_enabled": True,
+    "close_action": "",
     "hotkeys_enabled": True,
     "hotkey_toggle_overlay": "ctrl+shift+h",
     "hotkey_toggle_map": "ctrl+shift+m",
