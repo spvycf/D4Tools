@@ -1801,8 +1801,8 @@ def main():
 
     update_check_busy = {"on": False}
 
-    def present_update_result(result, *, quiet=False):
-        """Show update UI. Startup checks use quiet=True (prompt only when newer)."""
+    def present_update_result(result):
+        """Show the manual update-check result."""
         if not root.winfo_exists():
             return
         strings = TEXT[language.get()]
@@ -1815,8 +1815,6 @@ def main():
                 parent=root,
             ):
                 webbrowser.open(result.get("url") or REPOSITORY)
-            return
-        if quiet:
             return
         if status == "current":
             latest = result.get("latest") or VERSION
@@ -1852,7 +1850,7 @@ def main():
                     root.config(cursor="")
                 except tk.TclError:
                     return
-                present_update_result(result, quiet=False)
+                present_update_result(result)
 
             try:
                 root.after(0, show)
@@ -1860,22 +1858,6 @@ def main():
                 update_check_busy["on"] = False
 
         threading.Thread(target=worker, name="d4tools-update-check", daemon=True).start()
-
-    def startup_update_check():
-        """Every launch: check GitHub Releases in the background."""
-
-        def worker():
-            try:
-                result = check_latest_release(VERSION)
-            except Exception as exc:
-                logging.info("Startup update check failed: %s", exc)
-                result = {"status": "error", "message": str(exc)}
-            try:
-                root.after(0, lambda: present_update_result(result, quiet=True))
-            except tk.TclError:
-                pass
-
-        threading.Thread(target=worker, name="d4tools-startup-update", daemon=True).start()
 
     def choose_language(name):
         language.set(name)
@@ -2088,8 +2070,6 @@ def main():
     if hotkeys_checked.get():
         restart_hotkeys()
     root.after_idle(apply_default_window_size)
-    # Delay slightly so the control window finishes first layout before any prompt.
-    root.after(600, startup_update_check)
 
     def publish(*result):
         try:
