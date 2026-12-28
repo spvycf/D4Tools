@@ -187,11 +187,14 @@ def overlay_capture_needed(overlay_visible, diagnose):
     return overlay_visible is None or overlay_visible.is_set()
 
 
-def capture_mode_text(strings, mode):
-    """Format the current capture backend for the control window."""
+def capture_mode_text(strings, mode, latency_ms=None):
+    """Format the current capture backend and its per-frame latency for the control window."""
     key = {"dxgi": "capture_mode_dxgi", "gdi": "capture_mode_gdi"}.get(mode, "capture_mode_unknown")
     separator = "：" if strings["capture_mode"] == "采集模式" else ": "
-    return f"{strings['capture_mode']}{separator}{strings[key]}"
+    text = f"{strings['capture_mode']}{separator}{strings[key]}"
+    if latency_ms is not None:
+        text = f"{text} · {strings['capture_latency']} {latency_ms:.0f} ms"
+    return text
 
 
 def capture_scheme_label(strings, scheme):
@@ -309,6 +312,19 @@ def work(
     sidebar_tab_streak = 0
     gray_slots = [None, None]
     gray_active = 0
+    capture_latency = {"ema": None, "mode": None}
+
+    def record_capture_latency(grab_ms):
+        if diagnostic_state is None:
+            return
+        mode = capture.active_mode or capture.backend
+        if capture_latency["ema"] is None or capture_latency["mode"] != mode:
+            capture_latency["ema"] = grab_ms
+        else:
+            capture_latency["ema"] = capture_latency["ema"] * 0.8 + grab_ms * 0.2
+        capture_latency["mode"] = mode
+        diagnostic_state["capture_latency_ms"] = capture_latency["ema"]
+
     with (closing(skill_tracking), closing(ParagonTracking()) as paragon_tracking,
           ExitStack() as map_trackers, ScreenCapture(capture_scheme()) as capture):
         publish_capture_mode(diagnostic_state, capture)
@@ -415,7 +431,9 @@ def work(
                 stopping.wait(IDLE_WAIT_SECONDS)
                 continue
             left, top, width, height = bounds
+            grab_started = time.perf_counter()
             pixels = capture.grab(left, top, width, height)
+            record_capture_latency((time.perf_counter() - grab_started) * 1000.0)
             publish_capture_mode(diagnostic_state, capture)
             if sample:
                 sample_diagnostics(diagnostic_state, pixels, capture.last_error)
@@ -1447,12 +1465,14 @@ def main():
         left_host.pack_propagate(True)
 
     def measure_control_size():
-        """Fit the control window to content on 1K–4K DPI without clipping icons."""
+        """Fit the control window to its content, clamped to the screen."""
         root.update_idletasks()
         need_w = max(CONTROL_W, main_panel.winfo_reqwidth() + left_scroll.winfo_reqwidth())
+        # Show the whole panel when it fits; fall back to scrolling when it does not.
+        need_h = max(CONTROL_H, main_panel.winfo_reqheight())
         screen_w = max(1, root.winfo_screenwidth() - round(48 * dpi_scale))
         screen_h = max(1, root.winfo_screenheight() - round(96 * dpi_scale))
-        return min(need_w, screen_w), min(CONTROL_H, screen_h)
+        return min(need_w, screen_w), min(need_h, screen_h)
 
     def apply_default_window_size():
         unlock_left_column()
@@ -1929,7 +1949,9 @@ def main():
         capture_fallback_label.configure(
             text=capture_fallback_text(strings, diagnostic_state.get("capture_fallback")),
         )
-        capture_mode_label.configure(text=capture_mode_text(strings, diagnostic_state.get("capture_mode")))
+        capture_mode_label.configure(
+            text=capture_mode_text(strings, diagnostic_state.get("capture_mode"), diagnostic_state.get("capture_latency_ms")),
+        )
         for number, widget, text_builder in feature_entries:
             suffix = " " if widget is build_button else ""
             widget.configure(text=f"{number}. {text_builder(strings)}{suffix}")
@@ -2117,7 +2139,7 @@ def main():
             text=capture_fallback_text(TEXT[language.get()], diagnostic_state.get("capture_fallback")),
         )
         capture_mode_label.configure(
-            text=capture_mode_text(TEXT[language.get()], diagnostic_state.get("capture_mode")),
+            text=capture_mode_text(TEXT[language.get()], diagnostic_state.get("capture_mode"), diagnostic_state.get("capture_latency_ms")),
         )
         world_legend_added = False
         current_window = foreground()

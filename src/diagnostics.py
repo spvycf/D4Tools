@@ -89,16 +89,24 @@ def show_diagnostics(root, english, version, state, start_test, overlay_enabled)
         yes, no = tr("是", "Yes"), tr("否", "No")
         tabs = state.get("tabs")
         render = state.get("render", ("not_checked", None))
+
+        def capture_mode_value():
+            text = {
+                "dxgi": tr("DXGI 视频流", "DXGI video stream"),
+                "gdi": tr("GDI 截图", "GDI screenshot"),
+            }.get(state.get("capture_mode"), unknown)
+            latency = state.get("capture_latency_ms")
+            if latency is not None and state.get("capture_mode") in ("dxgi", "gdi"):
+                text = f"{text} · {tr('延迟', 'Latency')} {latency:.0f} ms"
+            return text
+
         values = {
             "system": f"{platform.system()} {platform.version()} · {platform.machine()} · D4Tools {version}",
             "foreground": f"{no} (Win32 {lookup_error})" if lookup_error is not None else (yes if in_game else no),
             "game": process or unknown,
             "client": f"{bounds[0]} × {bounds[1]}" if bounds else unknown,
             "dpi": str(dpi) if dpi else unknown,
-            "capture_mode": {
-                "dxgi": tr("DXGI 视频流", "DXGI video stream"),
-                "gdi": tr("GDI 截图", "GDI screenshot"),
-            }.get(state.get("capture_mode"), unknown),
+            "capture_mode": capture_mode_value(),
             "capture": status(state.get("capture", ("not_checked", None))),
             "tabs": " / ".join(yes if visible else no for visible in tabs) if tabs is not None else unknown,
             "maps": str(state.get("maps", 0)),
@@ -127,6 +135,7 @@ def show_diagnostics(root, english, version, state, start_test, overlay_enabled)
             "foreground_game_and_lookup_error": state.get("foreground"),
             "last_game_executable_client_size_dpi": state.get("game"),
             "capture_mode": state.get("capture_mode"),
+            "capture_latency_ms": state.get("capture_latency_ms"),
             "capture_status_and_win32_error": state.get("capture"),
             "skill_and_paragon_tabs_detected": state.get("tabs"),
             "loaded_map_regions": state.get("maps", 0),
