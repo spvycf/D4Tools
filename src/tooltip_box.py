@@ -2,6 +2,13 @@
 import cv2
 import numpy as np
 
+# 对比框与悬停框允许的最大重叠比例。
+COMPARE_OVERLAP_MAX_RATIO = 0.20
+# 用左侧探测点找已装备提示框时，相对悬停框左缘的内缩像素。
+COMPARE_LEFT_PROBE_INSET = 8
+# 左右两框高度差相对较高框的上限。
+COMPARE_HEIGHT_DIFF_MAX_RATIO = 0.45
+
 
 def find_tooltip_box(pixels, cursor_x, cursor_y):
     """Locate a Diablo IV tooltip card adjacent to (cursor_x, cursor_y), even over dark UI."""
@@ -80,6 +87,41 @@ def find_tooltip_box(pixels, cursor_x, cursor_y):
                 bh += by - new_by
                 by = new_by
     return x0 + bx, y0 + by, bw, bh
+
+
+def _box_overlap_ratio(left_box, right_box):
+    """计算两框重叠面积相对较小框的比例。"""
+    lx, ly, lw, lh = left_box
+    rx, ry, rw, rh = right_box
+    ix0, iy0 = max(lx, rx), max(ly, ry)
+    ix1, iy1 = min(lx + lw, rx + rw), min(ly + lh, ry + rh)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    overlap = (ix1 - ix0) * (iy1 - iy0)
+    smaller = min(lw * lh, rw * rh)
+    return overlap / smaller if smaller else 0.0
+
+
+def find_compare_tooltip_boxes(pixels, cursor_x, cursor_y):
+    """找出对比界面中的已装备框和背包装备框，左为已装备，右为背包。"""
+    hover_box = find_tooltip_box(pixels, cursor_x, cursor_y)
+    if hover_box is None:
+        return None
+    hx, hy, hw, hh = hover_box
+    probe_x = max(0, hx - max(hw // 2, COMPARE_LEFT_PROBE_INSET))
+    probe_y = hy + hh // 2
+    left_box = find_tooltip_box(pixels, probe_x, probe_y)
+    if left_box is None or left_box == hover_box:
+        return None
+    lx, ly, lw, lh = left_box
+    if lx + lw / 2 >= hx + hw / 2:
+        return None
+    if _box_overlap_ratio(left_box, hover_box) > COMPARE_OVERLAP_MAX_RATIO:
+        return None
+    taller = max(hh, lh)
+    if taller and abs(hh - lh) / taller > COMPARE_HEIGHT_DIFF_MAX_RATIO:
+        return None
+    return left_box, hover_box
 
 
 class TooltipBoxTracker:

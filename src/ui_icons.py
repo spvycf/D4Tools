@@ -117,6 +117,14 @@ def _draw_sidebar_affix(img, _s, k):
     cv2.line(img, (4 * k, 11 * k), (10 * k, 11 * k), _hex_bgra("#ffd266"), max(1, round(1.1 * k)), cv2.LINE_AA)
 
 
+def _draw_gear_compare(img, _s, k):
+    cv2.rectangle(img, (1 * k, 3 * k), (7 * k, 13 * k), _hex_bgra("#1d1a18"), -1)
+    cv2.rectangle(img, (1 * k, 3 * k), (7 * k, 13 * k), _hex_bgra("#76e86b"), round(1.0 * k))
+    cv2.rectangle(img, (9 * k, 3 * k), (15 * k, 13 * k), _hex_bgra("#1d1a18"), -1)
+    cv2.rectangle(img, (9 * k, 3 * k), (15 * k, 13 * k), _hex_bgra("#ffd266"), round(1.0 * k))
+    cv2.line(img, (7 * k, 8 * k), (9 * k, 8 * k), _hex_bgra("#f0a24a"), max(1, round(1.1 * k)), cv2.LINE_AA)
+
+
 ICON_SPECS = {
     "worm": lambda i, s, k: _draw_ring(i, s, k, "#220b26", "#ef76ff", "#fff4ff"),
     "chest_mystery": lambda i, s, k: _draw_diamond(i, s, k, "#332005", "#ffd24d", "#fff7cc"),
@@ -135,6 +143,7 @@ ICON_SPECS = {
     "bag_grid": _draw_bag_grid,
     "sidebar_build": _draw_sidebar_build,
     "sidebar_affix": _draw_sidebar_affix,
+    "gear_compare": _draw_gear_compare,
 }
 
 

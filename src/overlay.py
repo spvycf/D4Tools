@@ -34,6 +34,7 @@ from hotkeys import (
     normalize_hotkey,
     resolve_hotkey_conflicts,
 )
+from gear_compare_live import GearCompareScanner
 from hud_readout import HudSmoother, character_sidebar_tab, read_hud, right_sidebar_open
 from minimap import MinimapTracker, minimap_bounds, terrain_patch
 from skill_highlight import SkillTracking, ability_viewport, ability_x, skill_tab_active, target_markers
@@ -269,6 +270,7 @@ def work(
     english_enabled=lambda: False,
     bag_grid_enabled=None,
     sidebar_build_enabled=None,
+    gear_compare_enabled=None,
     diagnostic_state=None,
     overlay_visible=None,
     capture_scheme=lambda: CAPTURE_SCHEME_AUTO,
@@ -295,6 +297,7 @@ def work(
     paragon_layout = None
     tracking_maps = False
     tooltip_box = TooltipBoxTracker()
+    gear_compare_scanner = GearCompareScanner(asset_path("ocr"))
     hud_smoother = HudSmoother()
     rune_icons = RuneIconScanner()
     rune_icon_templates = {"ready": None}
@@ -389,6 +392,7 @@ def work(
                 last_skill_tab = float("-inf")
                 paragon_tracking.reset()
                 tooltip_box.reset()
+                gear_compare_scanner.reset()
                 hud_smoother.reset()
                 rune_icons.reset()
                 last_sidebar_tab = None
@@ -397,6 +401,7 @@ def work(
             enabled = map_enabled.is_set() and tracker is not None
             bag_on = bool(bag_grid_enabled and bag_grid_enabled.is_set())
             sidebar_build_on = bool(sidebar_build_enabled is None or sidebar_build_enabled.is_set())
+            gear_compare_on = bool(gear_compare_enabled and gear_compare_enabled.is_set())
             if enabled != tracking_maps:
                 if tracker is not None:
                     tracker.reset()
@@ -421,7 +426,7 @@ def work(
                 capture_paused = False
             if (
                 not diagnose and not enabled and not build and not build_info_now and not hud_enabled.is_set()
-                and not timers_enabled.is_set() and not bag_on
+                and not timers_enabled.is_set() and not bag_on and not gear_compare_on
             ):
                 publish(None, None, [], "worms_disabled", count)
                 stopping.wait(IDLE_WAIT_SECONDS)
@@ -522,9 +527,10 @@ def work(
                 extra_marks = []
                 active_box = None
                 english = english_enabled()
+                cursor_xy = cursor_client_pos(left, top, width, height)
                 if sidebar_open:
                     active_box = tooltip_box.update(
-                        pixels, cursor_client_pos(left, top, width, height), started,
+                        pixels, cursor_xy, started,
                     )
                 if bag_on:
                     bag_gray = gray if gray is not None else gray_frame()
@@ -559,6 +565,14 @@ def work(
                 else:
                     sidebar_tab_streak = 0
                     last_sidebar_tab = None
+                if gear_compare_on and sidebar_open:
+                    advice_mark = gear_compare_scanner.update(
+                        pixels, cursor_xy, english=english,
+                    )
+                    if advice_mark is not None:
+                        extra_marks.append(advice_mark)
+                elif not gear_compare_on:
+                    gear_compare_scanner.reset()
                 return extra_marks
 
             if not enabled:
@@ -726,6 +740,18 @@ class Overlay:
         self.surface.draw_oval(x - radius, y - radius, x + radius, y + radius, outline="#220b26", width=4)
         self.surface.draw_oval(x - inner, y - inner, x + inner, y + inner, outline="#ef76ff", width=2)
         self.surface.draw_oval(x - 2, y - 2, x + 2, y + 2, fill="#fff4ff")
+
+    def _draw_gear_compare_banner(self, x, y, size, text, recommend_replace):
+        pad_x = max(6, round(size * .5))
+        pad_y = max(3, round(size * .25))
+        text_w, _ = self.surface.measure_text(text, size)
+        box_w = text_w + 2 * pad_x
+        box_h = size + 2 * pad_y + 4
+        left = max(0, x - box_w // 2)
+        fill = "#123016" if recommend_replace else "#2b0e10"
+        outline = "#76e86b" if recommend_replace else "#ff9e9e"
+        self.surface.draw_rect(left, y, left + box_w, y + box_h, fill=fill, outline=outline, width=2)
+        self.surface.draw_text(left + pad_x, y + pad_y + 1, text, outline, size, anchor="nw")
 
     def _draw_conflict_banner(self, x, y, size, text):
         pad_x = max(6, round(size * .5))
@@ -1081,6 +1107,9 @@ class Overlay:
                         if lines:
                             self._draw_paragon_plan(x, y, radius, lines)
                         continue
+                    if rank[0][0] == "gear_compare":
+                        self._draw_gear_compare_banner(x, y, radius, rank[0][1], rank[0][2])
+                        continue
                     if rank[0][0] == "sidebar_build":
                         _, tab_kind, panel_data, tooltip_box = rank[0][:4]
                         show_affixes = rank[0][4] if len(rank[0]) > 4 else True
@@ -1432,6 +1461,7 @@ def main():
         prefs["bag_grid_enabled"] = bool(bag_grid_checked.get())
         prefs["sidebar_build_enabled"] = bool(sidebar_build_checked.get())
         prefs["sidebar_affix_enabled"] = bool(sidebar_affix_checked.get())
+        prefs["gear_compare_enabled"] = bool(gear_compare_checked.get())
         prefs["hotkeys_enabled"] = bool(hotkeys_checked.get())
         prefs["hotkey_toggle_overlay"] = hotkey_specs["toggle_overlay"]
         prefs["hotkey_toggle_map"] = hotkey_specs["toggle_map"]
@@ -1645,6 +1675,27 @@ def main():
         features, sidebar_affix_checked, toggle_sidebar_affix, "sidebar_affix"
     )
 
+    gear_compare_enabled = threading.Event()
+    gear_compare_checked = tk.BooleanVar(value=bool(prefs.get("gear_compare_enabled", False)))
+    if gear_compare_checked.get():
+        gear_compare_enabled.set()
+
+    def toggle_gear_compare():
+        previous = gear_compare_enabled.is_set()
+        if gear_compare_checked.get():
+            gear_compare_enabled.set()
+        else:
+            gear_compare_enabled.clear()
+        logging.info(
+            "[D4Tools][GearCompare] 装备对比建议开关更新 enabled=%s->%s",
+            previous, gear_compare_enabled.is_set(),
+        )
+        persist_settings()
+
+    gear_compare_cell, gear_compare_check = make_icon_checkbutton(
+        features, gear_compare_checked, toggle_gear_compare, "gear_compare"
+    )
+
     build_panel = create_build_panel(
         content, language, select_build, CACHE / "build-history.json",
         on_build_aspects=select_build_aspects,
@@ -1695,6 +1746,7 @@ def main():
     register_feature(bag_grid_cell, bag_grid_check, lambda strings: strings["bag_grid"])
     register_feature(sidebar_build_cell, sidebar_build_check, lambda strings: strings["sidebar_build"])
     register_feature(sidebar_affix_cell, sidebar_affix_check, lambda strings: strings["sidebar_affix"])
+    register_feature(gear_compare_cell, gear_compare_check, lambda strings: strings["gear_compare"])
 
     layers_title, layers_frame, sync_layers = make_collapsible_section(
         main_panel, layers_expanded, on_change=after_section_toggle,
@@ -2113,6 +2165,7 @@ def main():
                 english_enabled=lambda: english_ui["value"],
                 bag_grid_enabled=bag_grid_enabled,
                 sidebar_build_enabled=sidebar_build_enabled,
+                gear_compare_enabled=gear_compare_enabled,
                 diagnostic_state=diagnostic_state,
                 overlay_visible=overlay_visible,
                 capture_scheme=lambda: capture_scheme_state["value"],
@@ -2183,6 +2236,9 @@ def main():
                                 filtered.append((mark[0], mark[1], mark[2], ("timers", mark[3][1], entries)))
                     elif tag in {"icon_label", "icon_watch"}:
                         filtered.append(mark)
+                    elif tag == "gear_compare":
+                        if gear_compare_checked.get():
+                            filtered.append(mark)
                     elif tag == "sidebar_build":
                         tab_kind, panel_data, tooltip_box = mark[3][1:4]
                         filtered.append((
