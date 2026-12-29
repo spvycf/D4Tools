@@ -1,0 +1,4 @@
+# 装备对比 OCR 需要下载的模型，放到本目录
+PP-OCRv6_det_small.onnx
+PP-OCRv6_rec_small.onnx
+ch_ppocr_mobile_v2.0_cls_mobile.onnx
